@@ -1,0 +1,256 @@
+/** Gmail adapter and standalone Apps Script application. */
+const SO = Object.freeze({
+  sheet: 'Számlák', zone: 'Europe/Budapest',
+  candidateQuery: '{subject:számla subject:számlaértesítő subject:számlája subject:díjbekérő subject:invoice subject:proforma subject:esedékes filename:szamla filename:számla filename:invoice "fizetési határidő" "befizetési határidő" "fizetendő összeg" "payment due" "amount due"}',
+  statuses: ['ELLENŐRIZENDŐ','NYITOTT','FIZETVE','NEM_FIZETENDŐ'],
+  headers: ['Gmail ID','Rögzítve','Feladó','Tárgy','Típus','Számlaszám','Összeg','Pénznem','Határidő','Státusz','Ellenőrzési megjegyzés','Forráslevél','PDF lenyomat','Bizonylatkulcs'],
+  maxPdf: 2 * 1024 * 1024, lookbackDays: 14, maxNew: 25, maxAgeMs: 180000,
+});
+
+function setupSzamlaor() {
+  const prop = PropertiesService.getUserProperties();
+  const email = mailbox_();
+  if (prop.getProperty('SZO_SHEET')) {
+    const old = state_();
+    console.log(old.book.getUrl());
+    return old.book.getUrl();
+  }
+  const book = SpreadsheetApp.create('Számlaőr – ' + email);
+  book.setSpreadsheetTimeZone(SO.zone);
+  const tab = book.getSheets()[0].setName(SO.sheet);
+  tab.appendRow(SO.headers);
+  tab.setFrozenRows(1);
+  tab.getRange('1:1').setFontWeight('bold');
+  ['A:A','F:F','I:I','M:N'].forEach(c => tab.getRange(c).setNumberFormat('@'));
+  tab.getRange('J2:J').setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireValueInList(SO.statuses, true).setAllowInvalid(false).build());
+  tab.hideColumns(13,2);
+  prop.setProperties({SZO_SHEET:book.getId(), SZO_OWNER:email});
+  console.log(book.getUrl());
+  return book.getUrl();
+}
+
+function previewSzamlaor() {
+  return processSzamlaor_({send:false});
+}
+function dailySzamlaor() {
+  return processSzamlaor_({send:true});
+}
+function enableSzamlaor() {
+  state_();
+  disableSzamlaor();
+  ScriptApp.newTrigger('dailySzamlaor').timeBased().everyDays(1).atHour(8).inTimezone(SO.zone).create();
+}
+function disableSzamlaor() {
+  ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()==='dailySzamlaor')
+    .forEach(t=>ScriptApp.deleteTrigger(t));
+}
+function enablePdfOcr() { state_().prop.setProperty('SZO_OCR','true'); }
+function disablePdfOcr() { state_().prop.setProperty('SZO_OCR','false'); }
+
+function mailbox_() {
+  const email = String(Gmail.Users.getProfile('me').emailAddress || '').toLowerCase();
+  if (!/^[^\s,@]+@[^\s,@]+$/.test(email)) throw Error('A Gmail-fiók nem azonosítható.');
+  return email;
+}
+function state_() {
+  const prop = PropertiesService.getUserProperties();
+  const email = mailbox_();
+  const id = prop.getProperty('SZO_SHEET');
+  if (!id || prop.getProperty('SZO_OWNER') !== email) throw Error('Futtasd először a setupSzamlaor műveletet a megfelelő fiókkal.');
+  const book = SpreadsheetApp.openById(id);
+  const tab = book.getSheetByName(SO.sheet);
+  if (!tab || SO.headers.join('|') !== tab.getRange(1,1,1,SO.headers.length).getDisplayValues()[0].join('|')) {
+    throw Error('A Számlák munkalap vagy a fejléce megváltozott.');
+  }
+  return {prop,email,book,tab};
+}
+function b64_(data) {
+  const s = String(data || '');
+  if (!s) return [];
+  return Utilities.base64DecodeWebSafe(s + '='.repeat((4-s.length%4)%4));
+}
+function htmlPlain_(html) {
+  return html.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi,' ')
+    .replace(/<(?:br\b[^>]*|\/(?:p|tr|div|li))>/gi,'\n').replace(/<[^>]*>/g,' ')
+    .replace(/&(?:nbsp|#160);/gi,' ').replace(/&amp;/gi,'&')
+    .replace(/&#(x[\da-f]+|\d+);/gi,(m,n)=>{
+      const p = n[0].toLowerCase()==='x' ? parseInt(n.slice(1),16) : Number(n);
+      return p > 0 && p <= 0x10ffff ? String.fromCodePoint(p) : m;
+    });
+}
+function emailParts_(p, dst) {
+  if (!p) return;
+  if (p.mimeType === 'message/rfc822') { dst.unknownDocs = true; return; }
+  const mime = String(p.mimeType || '').toLowerCase();
+  const pdfName = /\.pdf$/i.test(p.filename || '');
+  if (pdfName || mime==='application/pdf') dst.files.push(p);
+  else if (p.filename && !/^image\//.test(mime)) dst.unknownDocs = true;
+  else if (!p.filename && (mime==='text/plain' || mime==='text/html') && p.body && p.body.data) {
+    const ctype = (p.headers || []).find(h=>h.name.toLowerCase()==='content-type');
+    const charset = ctype?.value.match(/charset\s*=\s*["']?([\w-]+)/i)?.[1] || 'UTF-8';
+    let body;
+    try { body = Utilities.newBlob(b64_(p.body.data)).getDataAsString(charset); }
+    catch (_) { body = Utilities.newBlob(b64_(p.body.data)).getDataAsString('UTF-8'); }
+    dst[mime==='text/plain' ? 'plain' : 'html'].push(body);
+  }
+  (p.parts || []).forEach(c=>emailParts_(c,dst));
+}
+function digestHex_(bytes) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes).map(b=>
+    ((b+256)%256).toString(16).padStart(2,'0')).join('');
+}
+function docsText_(doc) {
+  function walk(node) {
+    if (Array.isArray(node)) return node.map(walk).join('');
+    if (!node || typeof node !== 'object') return '';
+    if (node.textRun) return node.textRun.content || '';
+    return ['content','paragraph','elements','table','tableRows','tableCells','tableOfContents']
+      .map(k=>walk(node[k])).join('');
+  }
+  return walk(doc.body);
+}
+function readPdf_(messageId,p,ocr) {
+  if (!p.body || p.body.size > SO.maxPdf) return {notice:'A PDF túl nagy vagy nem hozzáférhető.'};
+  const source = p.body.attachmentId ? Gmail.Users.Messages.Attachments.get('me',messageId,p.body.attachmentId) : p.body;
+  const bytes = b64_(source.data);
+  if (!bytes.length || bytes.length > SO.maxPdf) return {notice:'A PDF üres vagy túl nagy.'};
+  if (bytes.slice(0,5).map(b=>String.fromCharCode(b)).join('') !== '%PDF-') return {notice:'A csatolmány nem felismerhető PDF.'};
+  const hash = digestHex_(bytes);
+  if (!ocr) return {hash, notice:'PDF, amelyet az OCR bekapcsolásáig kézzel kell ellenőrizni.'};
+  let docId;
+  try {
+    const temp = Drive.Files.create({name:'Szamlaor OCR ' + hash.slice(0,12),mimeType:'application/vnd.google-apps.document'},
+      Utilities.newBlob(bytes,'application/pdf','invoice.pdf'),{ocrLanguage:'hu',fields:'id'});
+    docId = temp.id;
+    const value = docsText_(Docs.Documents.get(docId));
+    return value.trim() ? {hash,text:value} : {hash,notice:'A PDF-ből nem olvasható ki szöveg.'};
+  } catch (_) {
+    return {hash,notice:'A PDF beolvasása sikertelen, ellenőrizd az eredetit.'};
+  } finally {
+    if (docId) try { Drive.Files.remove(docId); }
+    catch (_) {
+      // Only a script-created temporary ID is retained for cleanup, never invoice content.
+      const props = PropertiesService.getUserProperties();
+      props.setProperty('SZO_OCR_TEMP_' + docId, '1');
+    }
+  }
+}
+function cleanupOcr_(prop) {
+  let warnings = 0;
+  Object.keys(prop.getProperties()).filter(k=>k.startsWith('SZO_OCR_TEMP_')).forEach(k=>{
+    try { Drive.Files.remove(k.slice('SZO_OCR_TEMP_'.length)); prop.deleteProperty(k); }
+    catch (e) {
+      if (/not found|404/i.test(String(e))) prop.deleteProperty(k);
+      else warnings++;
+    }
+  });
+  return warnings;
+}
+function importOne_(id, s, rows, ocr) {
+  const msg = Gmail.Users.Messages.get('me', id, {format:'full'});
+  if ((msg.labelIds || []).some(x=>['SPAM','TRASH','DRAFT','SENT'].includes(x))) return false;
+  const h = Object.fromEntries((msg.payload.headers || []).map(x=>[x.name.toLowerCase(),x.value]));
+  const parts = {plain:[],html:[],files:[],unknownDocs:false};
+  emailParts_(msg.payload,parts);
+  const body = parts.plain.join('\n') || htmlPlain_(parts.html.join('\n'));
+  const email = {subject:h.subject,from:h.from,text:body};
+  if (!SzamlaCore.candidate(email, parts.files.map(p=>p.filename || ''))) return false;
+  const selected = parts.files.length === 1 ? readPdf_(id,parts.files[0],ocr) : {};
+  const note = [selected.notice,
+    parts.files.length > 1 ? 'Több PDF: ellenőrizd külön az eredeti bizonylatokat.' : '',
+    parts.unknownDocs ? 'Van nem feldolgozott csatolmány.' : '',
+    !parts.files.length && /(?:számla (?:megtekintése|letöltése)|view (?:your )?invoice|download (?:your )?invoice|számlaértesítő|fizessen online)/iu.test(h.subject + ' ' + body) ? 'Számlalink lehet a levélben; a rendszer nem nyit meg linket.' : '',
+  ].filter(Boolean).join(' ');
+  const p = SzamlaCore.extract(email,selected.text,note);
+  const sameHash = selected.hash && rows.byHash.get(selected.hash + '|' + p.kind);
+  const business = p.businessKey && rows.byBusiness.get(p.businessKey);
+  const previous = sameHash || business;
+  const agrees = previous && p.due && p.amount !== '' && p.due === previous.due &&
+    String(p.amount) === previous.amount && p.currency === previous.currency;
+  if (previous) {
+    p.status = 'ELLENŐRIZENDŐ';
+    p.reason = (p.reason ? p.reason + ' ' : '') +
+      (sameHash || agrees ? 'Lehetséges ismétlés, ne fizesd ki újra. ' : 'Egyező számlaszám, eltérő vagy hiányos részletek. ') +
+      'Korábbi Gmail ID: ' + previous.id;
+  }
+  const link = 'https://mail.google.com/mail/u/?authuser=' + encodeURIComponent(s.email) + '#all/' +
+    encodeURIComponent(msg.threadId || id);
+  const safe = SzamlaCore.sheetText;
+  s.tab.appendRow([id,new Date(),safe(p.sender),safe(p.subject),p.kind,safe(p.invoiceNo),p.amount,p.currency,
+    p.due,p.status,safe(p.reason),link,selected.hash || '',p.businessKey]);
+  const v = {id,due:p.due,amount:String(p.amount),currency:p.currency};
+  if (selected.hash && !sameHash) rows.byHash.set(selected.hash + '|' + p.kind,v);
+  if (p.businessKey && !business) rows.byBusiness.set(p.businessKey,v);
+  rows.seen.add(id);
+  return true;
+}
+function rowValues_(tab) {
+  return tab.getLastRow() <= 1 ? [] : tab.getRange(2,1,tab.getLastRow()-1,SO.headers.length).getValues();
+}
+function formatDue_(value) {
+  return value instanceof Date ? Utilities.formatDate(value,SO.zone,'yyyy-MM-dd') : value;
+}
+function prior_(values) {
+  const idx = {seen:new Set(),byHash:new Map(),byBusiness:new Map()};
+  values.forEach(v=>{
+    const row={id:v[0],due:formatDue_(v[8]),amount:String(v[6]),currency:v[7]};
+    idx.seen.add(v[0]);
+    if (v[12] && !idx.byHash.has(v[12]+'|'+v[4])) idx.byHash.set(v[12]+'|'+v[4],row);
+    if (v[13] && !idx.byBusiness.has(v[13])) idx.byBusiness.set(v[13],row);
+  });
+  return idx;
+}
+function scan_(s) {
+  const idx = prior_(rowValues_(s.tab));
+  const cutoff = Date.now()+SO.maxAgeMs;
+  const ocr = s.prop.getProperty('SZO_OCR')!=='false';
+  let added=0, failed=0, partial=false, next;
+  do {
+    const page = Gmail.Users.Messages.list('me',{q:'newer_than:'+SO.lookbackDays+'d -in:trash -in:spam -in:sent -in:drafts '+SO.candidateQuery,
+      maxResults:100,pageToken:next,includeSpamTrash:false});
+    for (const stub of page.messages || []) {
+      if (idx.seen.has(stub.id)) continue;
+      if (Date.now() > cutoff || added+failed >= SO.maxNew) { partial=true; break; }
+      try { if (importOne_(stub.id,s,idx,ocr)) added++; }
+      catch (_) { failed++; }
+    }
+    next=page.nextPageToken;
+    if (Date.now() > cutoff && next) partial=true;
+  } while(next && !partial);
+  return {added,failed,partial};
+}
+function buildReport_(s,ingest,now) {
+  const order={LEJÁRT:0,MA:1,HAMAROSAN:2,ELLENŐRIZENDŐ:3};
+  const summary=rowValues_(s.tab).map(v=>({subject:v[3],type:v[4],amount:v[6],currency:v[7],due:formatDue_(v[8]),status:v[9]}))
+    .map(x=>({...x,flag:SzamlaCore.reminder(x,now,3)})).filter(x=>x.flag)
+    .sort((a,b)=>order[a.flag]-order[b.flag] || String(a.due).localeCompare(String(b.due)));
+  const lines=summary.slice(0,35).map(x=>[x.flag,x.type,x.due || 'nincs határidő',x.amount === '' ? '' : x.amount+' '+x.currency,x.subject].filter(Boolean).join(' | '));
+  if (summary.length>35) lines.push('További tételek: '+(summary.length-35));
+  if (ingest.failed || ingest.partial || ingest.scanError || ingest.temp) lines.unshift('A beolvasás nem teljes. Ellenőrizd az Apps Script futási naplóját. Hibák: '+ingest.failed+'; függő OCR-takarítás: '+ingest.temp+'.');
+  return {count:summary.length, body:lines.length ? 'Számlaőr – '+now+'\n\n'+lines.join('\n')+
+    '\n\nNyilvántartás: '+s.book.getUrl()+'\nCsak ellenőrzött számlát fizess. A rendezett tételeket jelöld a táblázatban.' : ''};
+}
+function processSzamlaor_(options) {
+  const guard = LockService.getUserLock();
+  if (!guard.tryLock(5000)) throw Error('Már fut a számlafeldolgozás.');
+  try {
+    const s = state_();
+    const now = Utilities.formatDate(new Date(),SO.zone,'yyyy-MM-dd');
+    const temp = cleanupOcr_(s.prop);
+    let ingest;
+    try { ingest=scan_(s); }
+    catch (_) { ingest={added:0,failed:1,partial:true,scanError:true}; }
+    ingest.temp=temp;
+    SpreadsheetApp.flush();
+    const report=buildReport_(s,ingest,now);
+    if (options.send && report.body && s.prop.getProperty('SZO_LAST_NOTICE')!==now) {
+      MailApp.sendEmail({to:s.email,subject:'Számlaőr – határidők és ellenőrzések',body:report.body});
+      s.prop.setProperty('SZO_LAST_NOTICE',now);
+    }
+    const result={added:ingest.added,failed:ingest.failed,partial:ingest.partial,
+      pendingReviewOrDue:report.count,sheet:s.book.getUrl()};
+    console.log(JSON.stringify(result));
+    return result;
+  } finally { guard.releaseLock(); }
+}

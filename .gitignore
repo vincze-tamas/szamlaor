@@ -1,0 +1,8 @@
+.clasprc.json
+.clasp.json
+.env*
+node_modules/
+*.pdf
+*.eml
+*.zip
+.DS_Store
