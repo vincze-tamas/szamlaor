@@ -16,6 +16,9 @@ Gmail-alapú, saját fiókban futó fizetésihatáridő-figyelő közüzemi szá
 5. Futtasd a `previewSzamlaor` műveletet. Ez a saját teszttáblába ír, de nem küld e-mailt. Az összeget és a határidőt vesd össze pár ismert, friss számláddal. Az első 14 napban talált régi tételek egy része már rendezett lehet: a napi jelzés bekapcsolása előtt ezt nézd át. A második futás nem duplázhatja ugyanazt a levelet.
 6. Ha rendben a minta, futtasd az `enableSzamlaor` műveletet. Ez naponta egyszer, budapesti idő szerint a 8 órai sávban futtatja a figyelőt. A `dailySzamlaor` kézi futtatása is küldhet összesítőt, ezért csak próbajelzéshez használd. A `disableSzamlaor` leállítja a napi futást. A második fiókhoz külön projektet hozz létre ugyanebből a forrásból.
 
+## Ha a próba hibákat jelez
+Ha a futásban `failed` nem nulla, nézd meg az `errors` mezőt. Az szakaszonként és hibakódonként összesít (például `GMAIL_GET:PERMISSION`, `MESSAGE_DECODE:DECODE`, `SHEET_WRITE:SHEET_RULE` vagy `GMAIL_LIST:TEMPORARY`). A `partial: false` csak azt jelenti, hogy a futás nem állt meg a feldolgozási korlátnál, nem azt, hogy minden sikerült. Hibajelentéshez az `errors` mező elegendő; a futás a levéltartalmat, a szolgáltató nyers hibaüzenetét és a számlaadatokat nem írja a naplóba. A napi emlékeztetést akkor kapcsold be, ha a próba eredménye megfelel a mintaszámláknak.
+
 ## Adat és határok
 A Google hozzájárulásban kért Gmail-jog olvasási, fiókszintű; a script számlajelzésekre és a legutóbbi 14 napra szűkít. A táblázat szintén fiókjogot kér, a kód csak a saját maga létrehozta táblát használja. Az OCR az alkalmazással használt Drive-fájlokra korlátozott jogot használ. Értesítést csak a futtató Gmail-fiók saját címére küld. Nem kér banki, jelszó- vagy külső AI-kulcsot. A szolgáltató neve és egy PDF egyezése nem fizetési bizonyíték. Fizetés előtt a számlát a megszokott szolgáltatói felületen ellenőrizd.
 

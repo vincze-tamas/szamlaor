@@ -65,6 +65,29 @@ function state_() {
   }
   return {prop,email,book,tab};
 }
+/** Only fixed error codes may leave the importer, never provider messages or mail data. */
+function errorCode_(e) {
+  const m = String(e?.message || e || '');
+  if (/insufficient|access denied|unauthorized|forbidden|permission|authoriz|jogosultság|401|403/i.test(m)) return 'PERMISSION';
+  if (/quota|rate limit|429|service invoked too many|limit exceeded/i.test(m)) return 'QUOTA';
+  if (/temporarily|unavailable|backend error|deadline exceeded|timed? out|timeout|50[0234]/i.test(m)) return 'TEMPORARY';
+  if (/not found|does not exist|404/i.test(m)) return 'NOT_FOUND';
+  if (/charset|encoding|base64|decode|malformed input/i.test(m)) return 'DECODE';
+  if (/data validation|protected range|protected cell/i.test(m)) return 'SHEET_RULE';
+  if (/lookup|is not defined|is not a function/i.test(m)) return 'SERVICE_OR_RUNTIME';
+  if (/invalid argument|invalid id|invalid value|invalid parameter|bad request|400/i.test(m)) return 'INVALID_REQUEST';
+  if (/missing payload/i.test(m)) return 'NO_PAYLOAD';
+  if (e?.name === 'TypeError') return 'TYPE_ERROR';
+  return 'OTHER';
+}
+function step_(stage, fn) {
+  try { return fn(); }
+  catch (e) { throw {stage,reason:errorCode_(e)}; }
+}
+function noteError_(obj,stage,reason) {
+  const key = stage + ':' + reason;
+  obj[key] = (obj[key] || 0) + 1;
+}
 function b64_(data) {
   const s = String(data || '');
   if (!s) return [];
@@ -148,21 +171,32 @@ function cleanupOcr_(prop) {
   return warnings;
 }
 function importOne_(id, s, rows, ocr) {
-  const msg = Gmail.Users.Messages.get('me', id, {format:'full'});
+  const msg = step_('GMAIL_GET', () => Gmail.Users.Messages.get('me', id, {format:'full'}));
   if ((msg.labelIds || []).some(x=>['SPAM','TRASH','DRAFT','SENT'].includes(x))) return false;
-  const h = Object.fromEntries((msg.payload.headers || []).map(x=>[x.name.toLowerCase(),x.value]));
-  const parts = {plain:[],html:[],files:[],unknownDocs:false};
-  emailParts_(msg.payload,parts);
-  const body = parts.plain.join('\n') || htmlPlain_(parts.html.join('\n'));
-  const email = {subject:h.subject,from:h.from,text:body};
-  if (!SzamlaCore.candidate(email, parts.files.map(p=>p.filename || ''))) return false;
-  const selected = parts.files.length === 1 ? readPdf_(id,parts.files[0],ocr) : {};
+  const {email,parts} = step_('MESSAGE_DECODE', () => {
+    if (!msg.payload) throw Error('Missing payload');
+    const h = Object.fromEntries((msg.payload.headers || []).map(x=>[x.name.toLowerCase(),x.value]));
+    const parts = {plain:[],html:[],files:[],unknownDocs:false};
+    emailParts_(msg.payload,parts);
+    const text = parts.plain.join('\n') || htmlPlain_(parts.html.join('\n'));
+    return {email:{subject:h.subject,from:h.from,text},parts};
+  });
+  const isCandidate = step_('CANDIDATE', () => SzamlaCore.candidate(email, parts.files.map(p=>p.filename || '')));
+  if (!isCandidate) return false;
+  let selected = {};
+  if (parts.files.length === 1) {
+    try { selected = step_('PDF_ATTACHMENT', () => readPdf_(id,parts.files[0],ocr)); }
+    catch (e) {
+      // A broken attachment must be visible as a review entry, never a payable invoice.
+      selected = {notice:'A PDF-csatolmány nem volt olvasható (' + e.reason + '); ellenőrizd az eredetit.'};
+    }
+  }
   const note = [selected.notice,
     parts.files.length > 1 ? 'Több PDF: ellenőrizd külön az eredeti bizonylatokat.' : '',
     parts.unknownDocs ? 'Van nem feldolgozott csatolmány.' : '',
-    !parts.files.length && /(?:számla (?:megtekintése|letöltése)|view (?:your )?invoice|download (?:your )?invoice|számlaértesítő|fizessen online)/iu.test(h.subject + ' ' + body) ? 'Számlalink lehet a levélben; a rendszer nem nyit meg linket.' : '',
+    !parts.files.length && /(?:számla (?:megtekintése|letöltése)|view (?:your )?invoice|download (?:your )?invoice|számlaértesítő|fizessen online)/iu.test(email.subject + ' ' + email.text) ? 'Számlalink lehet a levélben; a rendszer nem nyit meg linket.' : '',
   ].filter(Boolean).join(' ');
-  const p = SzamlaCore.extract(email,selected.text,note);
+  const p = step_('PARSE', () => SzamlaCore.extract(email,selected.text,note));
   const sameHash = selected.hash && rows.byHash.get(selected.hash + '|' + p.kind);
   const business = p.businessKey && rows.byBusiness.get(p.businessKey);
   const previous = sameHash || business;
@@ -177,8 +211,8 @@ function importOne_(id, s, rows, ocr) {
   const link = 'https://mail.google.com/mail/u/?authuser=' + encodeURIComponent(s.email) + '#all/' +
     encodeURIComponent(msg.threadId || id);
   const safe = SzamlaCore.sheetText;
-  s.tab.appendRow([id,new Date(),safe(p.sender),safe(p.subject),p.kind,safe(p.invoiceNo),p.amount,p.currency,
-    p.due,p.status,safe(p.reason),link,selected.hash || '',p.businessKey]);
+  step_('SHEET_WRITE', () => s.tab.appendRow([id,new Date(),safe(p.sender),safe(p.subject),p.kind,safe(p.invoiceNo),p.amount,p.currency,
+    p.due,p.status,safe(p.reason),link,selected.hash || '',p.businessKey]));
   const v = {id,due:p.due,amount:String(p.amount),currency:p.currency};
   if (selected.hash && !sameHash) rows.byHash.set(selected.hash + '|' + p.kind,v);
   if (p.businessKey && !business) rows.byBusiness.set(p.businessKey,v);
@@ -205,20 +239,33 @@ function scan_(s) {
   const idx = prior_(rowValues_(s.tab));
   const cutoff = Date.now()+SO.maxAgeMs;
   const ocr = s.prop.getProperty('SZO_OCR')!=='false';
-  let added=0, failed=0, partial=false, next;
+  let added=0, failed=0, skipped=0, partial=false, next, scanError=false;
+  const errors = {};
   do {
-    const page = Gmail.Users.Messages.list('me',{q:'newer_than:'+SO.lookbackDays+'d -in:trash -in:spam -in:sent -in:drafts '+SO.candidateQuery,
-      maxResults:100,pageToken:next,includeSpamTrash:false});
+    let page;
+    try {
+      const params = {q:'newer_than:'+SO.lookbackDays+'d -in:trash -in:spam -in:sent -in:drafts '+SO.candidateQuery,
+        maxResults:100,includeSpamTrash:false};
+      if (next) params.pageToken=next;
+      page = Gmail.Users.Messages.list('me',params);
+    } catch (e) {
+      failed++; scanError=true; partial=true;
+      noteError_(errors,'GMAIL_LIST',errorCode_(e));
+      break;
+    }
     for (const stub of page.messages || []) {
       if (idx.seen.has(stub.id)) continue;
       if (Date.now() > cutoff || added+failed >= SO.maxNew) { partial=true; break; }
-      try { if (importOne_(stub.id,s,idx,ocr)) added++; }
-      catch (_) { failed++; }
+      try { if (importOne_(stub.id,s,idx,ocr)) added++; else skipped++; }
+      catch (e) {
+        failed++;
+        noteError_(errors,e.stage || 'MESSAGE', e.reason || errorCode_(e));
+      }
     }
     next=page.nextPageToken;
     if (Date.now() > cutoff && next) partial=true;
   } while(next && !partial);
-  return {added,failed,partial};
+  return {added,failed,skipped,partial,scanError,errors};
 }
 function buildReport_(s,ingest,now) {
   const order={LEJÁRT:0,MA:1,HAMAROSAN:2,ELLENŐRIZENDŐ:3};
@@ -240,7 +287,7 @@ function processSzamlaor_(options) {
     const temp = cleanupOcr_(s.prop);
     let ingest;
     try { ingest=scan_(s); }
-    catch (_) { ingest={added:0,failed:1,partial:true,scanError:true}; }
+    catch (e) { ingest={added:0,failed:1,skipped:0,partial:true,scanError:true,errors:{['SCAN:'+errorCode_(e)]:1}}; }
     ingest.temp=temp;
     SpreadsheetApp.flush();
     const report=buildReport_(s,ingest,now);
@@ -248,7 +295,7 @@ function processSzamlaor_(options) {
       MailApp.sendEmail({to:s.email,subject:'Számlaőr – határidők és ellenőrzések',body:report.body});
       s.prop.setProperty('SZO_LAST_NOTICE',now);
     }
-    const result={added:ingest.added,failed:ingest.failed,partial:ingest.partial,
+    const result={added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
       pendingReviewOrDue:report.count,sheet:s.book.getUrl()};
     console.log(JSON.stringify(result));
     return result;

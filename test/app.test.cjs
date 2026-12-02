@@ -9,18 +9,18 @@ const HEADER=['Gmail ID','Rögzítve','Feladó','Tárgy','Típus','Számlaszám'
 const str='Fizetési határidő: 2026. 12. 03.\nFizetendő: 11 145 Ft\nSzámlaszám: TSZ-1234';
 const part=(s,mimeType='text/plain')=>({mimeType,body:{data:Buffer.from(s).toString('base64url'),size:Buffer.byteLength(s)}});
 const msg=(id,payload=part(str),labelIds=[],subject='Számla')=>({id,threadId:'thread-'+id,labelIds,payload:{...payload,headers:[{name:'Subject',value:subject},{name:'From',value:'Teszt <billing@example.test>'}]}});
-function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false}={}) {
+function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false}={}) {
   const values=[HEADER], mail=[], deleted=[], calls=[];
   const props=new Map([['SZO_SHEET','sheet'],['SZO_OWNER','owner@example.test'],['SZO_OCR',String(ocr)]]);
   const prop={getProperty:k=>props.get(k),setProperty:(k,v)=>props.set(k,v),getProperties:()=>Object.fromEntries(props),deleteProperty:k=>props.delete(k)};
-  const tab={getLastRow:()=>values.length,appendRow:r=>values.push(r),
+  const tab={getLastRow:()=>values.length,appendRow:r=>{if(failWrite) throw Error('Data validation: leak@example.invalid'); values.push(r);},
     getRange:(row)=>({getDisplayValues:()=>[HEADER],getValues:()=>values.slice(row-1)})};
   const book={getSheetByName:()=>tab,getUrl:()=> 'https://docs.google.com/spreadsheets/d/test'};
   const context=vm.createContext({
     console:{log(){}}, Gmail:{Users:{getProfile:()=>({emailAddress:'owner@example.test'}),
       Labels:{list:()=>({labels:[{name:'Szamlaor-Pilot',id:'L'}]})},
       Messages:{list:(who,opt)=>{calls.push(opt);if(failList)throw Error('offline');return {messages:data.map(d=>({id:d.id}))}},
-        get:(_who,id)=>{if(failGet)throw Error('offline'); return data.find(d=>d.id===id);}}}},
+        get:(_who,id)=>{if(failGet)throw Error('403 Permission denied: leak@example.invalid'); return data.find(d=>d.id===id);}}}},
     Drive:{Files:{create:(metadata,blob)=>{assert.equal(blob.type,'application/pdf');return {id:'temporary'};},remove:id=>deleted.push(id)}},
     Docs:{Documents:{get:()=>({body:{content:[{paragraph:{elements:[{textRun:{content:str}}]}}]}})}},
     PropertiesService:{getUserProperties:()=>prop},
@@ -33,7 +33,7 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false}={}) 
       computeDigest:(_a,b)=>[...crypto.createHash('sha256').update(Buffer.from(b)).digest()]},
   });
   vm.runInContext(core+'\n'+app,context);
-  return {values, mail, deleted, calls, run:name=>vm.runInContext(name+'()',context)};
+  return {values, mail, deleted, calls, setList:fn=>{context.Gmail.Users.Messages.list=fn;}, run:name=>vm.runInContext(name+'()',context)};
 }
 test('preview writes one deduplicated record without mail; no label is required',()=>{
   const m=setup({data:[msg('id1'), msg('id2',part(str),['SENT'])]});
@@ -81,12 +81,41 @@ test('OCR can be turned off; PDF stays in the review queue, not silently skipped
 test('Gmail search candidates are filtered before document processing',()=>{
   const m=setup({data:[
     msg('admin',part(str),[],'Kibocsátói regisztráció törlése'),
-    msg('receipt',part(str),[],'Sikeres bankkártyás fizetés'),
-    msg('failed',part(str),[],'Sikertelen online fizetés'),
+    msg('receipt',part(str),[],'Sikeres számlafizetés'),
+    msg('failed',part(str),[],'Sikertelen számlafizetés'),
     msg('marketing',part('Olvasd el a friss híreket.'),[],'Heti összefoglaló'),
     msg('real',part('<table><tr><td>Fizetendő összeg:</td><td>6 888 Ft</td></tr><tr><td>Fizetési határidő:</td><td>2026. 12. 15.</td></tr></table>','text/html'),[],'Értesítés'),
   ]});
   assert.equal(m.run('previewSzamlaor').added,1);
   assert.equal(m.values[1][0],'real'); assert.equal(m.values[1][6],6888);
   assert.equal(m.values[1][8],'2026-12-15');
+});
+
+test('diagnostic result differentiates Gmail permissions and sheet validation without logging raw errors',()=>{
+  let m=setup({failGet:true});
+  let r=m.run('previewSzamlaor');
+  assert.equal(r.failed,1); assert.equal(r.partial,false);
+  assert.equal(r.errors['GMAIL_GET:PERMISSION'],1);
+  assert.doesNotMatch(JSON.stringify(r),/leak@example/);
+  m=setup({failWrite:true});
+  r=m.run('previewSzamlaor');
+  assert.equal(r.errors['SHEET_WRITE:SHEET_RULE'],1);
+  assert.doesNotMatch(JSON.stringify(r),/leak@example/);
+});
+test('a later search-page failure keeps already processed row counts',()=>{
+  const m=setup();
+  let pages=0;
+  // Install a two-page search in the same VM; the second provider response fails.
+  m.setList(()=>{if(++pages===1) return {messages:[{id:'id1'}],nextPageToken:'next'}; throw Error('429 rate limit');});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.added,1); assert.equal(r.partial,true);
+  assert.equal(r.errors['GMAIL_LIST:QUOTA'],1);
+});
+test('a failed PDF fetch creates review instead of suppressing the entire message',()=>{
+  const p={mimeType:'application/pdf',body:{attachmentId:'fake-id',size:128}};
+  const m=setup({data:[msg('id1',p)]});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.added,1); assert.equal(r.failed,0);
+  assert.equal(m.values[1][9],'ELLENŐRIZENDŐ');
+  assert.match(m.values[1][10],/PDF-csatolmány nem volt olvasható/);
 });

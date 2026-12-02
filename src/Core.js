@@ -52,7 +52,7 @@ const SzamlaCore = (() => {
     const subject = flat(email.subject);
     const body = quotedTail(email.text).slice(0,20000);
     // Keep service-change messages, receipts and failed charges outside the payable queue.
-    if (/(?:számlakivonat|hírlevél|newsletter|kibocsátói regisztráció|regisztráció.{0,30}(?:törlése|megszűnése)|(?:sikeres|sikertelen|visszaigazolt)\s+(?:bankkártyás\s+|online\s+)?fizetés|fizetés visszaigazolása|payment (?:received|failed|confirmation|successful)|payment (?:declined|receipt)|(?:banki|tranzakciós) értesítő)/iu.test(subject)) return false;
+    if (/(?:számlakivonat|hírlevél|newsletter|kibocsátói regisztráció|regisztráció.{0,30}(?:törlése|megszűnése)|(?:sikeres|sikertelen|visszaigazolt)\s+(?:bankkártyás\s+|online\s+)?(?:számla\s*)?fizetés|fizetés visszaigazolása|payment (?:received|failed|confirmation|successful)|payment (?:declined|receipt)|(?:banki|tranzakciós) értesítő)/iu.test(subject)) return false;
     const invoiceCue = /(?:száml[áa](?:ja|d|értesítő|értesítés|szám|kép|sorszám)?|díjbekérő|invoice|pro\s*forma|payment\s+due)(?![\p{L}])/iu;
     if (invoiceCue.test(subject) || pdfNames.some(n=>invoiceCue.test(n))) return true;
     const bodyCue = /(?:fizetési határidő|befizetési határidő|fizetendő összeg|payment due|amount due)/iu.test(body);
