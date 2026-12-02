@@ -336,3 +336,10 @@ test('a partial or malformed model response is never accepted as a PDF amount',(
     assert.equal(r.withAmount,0);
   }
 });
+
+test("Apps Script source does not use logical assignment operators rejected by the editor",()=>{
+  for(const filename of ["Core","InvoicePdf","Main"]){
+    const source=fs.readFileSync(require.resolve("../src/"+filename+".js"),"utf8");
+    assert.doesNotMatch(source,/\|\|=|&&=|\?\?=/u,filename);
+  }
+});

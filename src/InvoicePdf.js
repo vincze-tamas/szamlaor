@@ -113,9 +113,9 @@ const SzamlaPdf = (() => {
       if(!qualified.test(ascii(lines[i])))continue;
       knownLabel=true;
       const same=lines[i], next=lines.slice(i+1,i+4).join(' ');
-      inlineCurrency ||= currency.test(same);
-      nearbyCurrency ||= currency.test(next);
-      nearbyNumbers ||= /\d/.test(next);
+      inlineCurrency = inlineCurrency || currency.test(same);
+      nearbyCurrency = nearbyCurrency || currency.test(next);
+      nearbyNumbers = nearbyNumbers || /\d/.test(next);
     }
     return !knownLabel ? 'NO_TOTAL_LABEL' : inlineCurrency ? 'LABEL_WITH_CURRENCY' :
       nearbyCurrency ? 'CURRENCY_IN_NEARBY_LINES' : nearbyNumbers ? 'NEARBY_NUMBER_NO_CURRENCY' : 'LABEL_WITHOUT_VALUE';
