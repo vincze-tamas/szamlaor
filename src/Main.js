@@ -33,10 +33,23 @@ function setupSzamlaor() {
 function previewSzamlaor() {
   return processSzamlaor_({send:false});
 }
+/** Validate the API model without providing a PDF, accessing Gmail, or writing to Sheets. */
+function testGeminiConnection() {
+  let result;
+  try { result=SzamlaGemini.probe(); }
+  catch(e) { result={ok:false,error:e.stage==='GEMINI' ? e.reason : errorCode_(e)}; }
+  console.log(JSON.stringify(result));
+  return result;
+}
 /** Private validation of the PDF importer, without Sheet writes or reminders. */
 function previewPdfIngestion() {
   const started=Date.now();
-  const out={decoder:'pdf-v3',scanned:0,skipped:0,failed:0,review:0,withAmount:0,withId:0,pdfWithAmount:0,pdfWithId:0,invoiceWithPdfAmount:0,invoiceWithPdfId:0,documentKinds:{},pdfFindings:{},amountLayouts:{},errors:{},partial:false};
+  const out={decoder:'gemini-pdf-v1',scanned:0,skipped:0,failed:0,review:0,withAmount:0,withId:0,pdfWithAmount:0,pdfWithId:0,invoiceWithPdfAmount:0,invoiceWithPdfId:0,documentKinds:{},pdfFindings:{},amountLayouts:{},errors:{},partial:false};
+  try { SzamlaGemini.config(); }
+  catch(e) {
+    noteError_(out.errors,'GEMINI',e.stage==='GEMINI'?e.reason:errorCode_(e));
+    console.log(JSON.stringify(out)); return out;
+  }
   const page=Gmail.Users.Messages.list('me',{q:'newer_than:45d has:attachment filename:pdf -in:trash -in:spam -in:sent -in:drafts '+SO.candidateQuery,
     maxResults:12,includeSpamTrash:false});
   for (const stub of page.messages || []) {
@@ -68,7 +81,7 @@ function dailySzamlaor() {
   return processSzamlaor_({send:true});
 }
 function enableSzamlaor() {
-  state_();
+  if(state_().prop.getProperty('SZO_OCR')!=='false')SzamlaGemini.config();
   disableSzamlaor();
   ScriptApp.newTrigger('dailySzamlaor').timeBased().everyDays(1).atHour(8).inTimezone(SO.zone).create();
 }
@@ -231,18 +244,6 @@ function digestHex_(bytes) {
   return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes).map(b=>
     ((b+256)%256).toString(16).padStart(2,'0')).join('');
 }
-function docsText_(doc) {
-  function walk(node) {
-    if (Array.isArray(node)) return node.map(walk).join('');
-    if (!node || typeof node !== 'object') return '';
-    if (node.textRun) return node.textRun.content || '';
-    if (Array.isArray(node.tableRows)) return node.tableRows.map(walk).join('');
-    if (Array.isArray(node.tableCells)) return node.tableCells.map(x=>walk(x).trim()).join('    ')+'\n';
-    return ['content','paragraph','elements','table','tableOfContents']
-      .map(k=>walk(node[k])).join('');
-  }
-  return walk(doc.body);
-}
 function readPdf_(messageId,p,ocr) {
   if (!p.body || p.body.size > SO.maxPdf) return {code:'PDF_SIZE_OR_MISSING',notice:'A PDF túl nagy vagy nem hozzáférhető.'};
   const source = p.body.attachmentId ? gmailJson_(messageId,p.body.attachmentId) : p.body;
@@ -250,37 +251,14 @@ function readPdf_(messageId,p,ocr) {
   if (bytes.slice(0,5).map(b=>String.fromCharCode(b)).join('') !== '%PDF-') return {code:'PDF_SIGNATURE',notice:'A csatolmány nem felismerhető PDF.'};
   const signed = bytes.map(b=>b>127 ? b-256 : b);
   const hash = digestHex_(signed);
-  if (!ocr) return {hash,code:'OCR_DISABLED',notice:'PDF, amelyet az OCR bekapcsolásáig kézzel kell ellenőrizni.'};
-  let docId;
-  let phase='OCR_CONVERT';
+  if (!ocr) return {hash,code:'OCR_DISABLED',notice:'PDF, amelyet a Gemini-feldolgozás bekapcsolásáig kézzel kell ellenőrizni.'};
   try {
-    const temp = Drive.Files.create({name:'Szamlaor OCR ' + hash.slice(0,12),mimeType:'application/vnd.google-apps.document'},
-      Utilities.newBlob(signed,'application/pdf','invoice.pdf'),{ocrLanguage:'hu',fields:'id'});
-    docId = temp.id;
-    phase='OCR_READ';
-    const value = docsText_(Docs.Documents.get(docId));
-    return value.trim() ? {hash,text:value} : {hash,code:'OCR_EMPTY',notice:'A PDF-ből nem olvasható ki szöveg.'};
+    const value=SzamlaGemini.transcribe(signed);
+    return value.trim() ? {hash,text:value} : {hash,code:'GEMINI_EMPTY',notice:'A Gemini nem talált olvasható bizonylatmezőt.'};
   } catch (e) {
-    return {hash,code:phase+':'+errorCode_(e),notice:'A PDF beolvasása sikertelen, ellenőrizd az eredetit.'};
-  } finally {
-    if (docId) try { Drive.Files.remove(docId); }
-    catch (_) {
-      // Only a script-created temporary ID is retained for cleanup, never invoice content.
-      const props = PropertiesService.getUserProperties();
-      props.setProperty('SZO_OCR_TEMP_' + docId, '1');
-    }
+    const reason=e.stage==='GEMINI' ? e.reason : errorCode_(e);
+    return {hash,code:'GEMINI:'+reason,notice:'A Gemini PDF-feldolgozás nem sikerült ('+reason+'); ellenőrizd az eredetit.'};
   }
-}
-function cleanupOcr_(prop) {
-  let warnings = 0;
-  Object.keys(prop.getProperties()).filter(k=>k.startsWith('SZO_OCR_TEMP_')).forEach(k=>{
-    try { Drive.Files.remove(k.slice('SZO_OCR_TEMP_'.length)); prop.deleteProperty(k); }
-    catch (e) {
-      if (/not found|404/i.test(String(e))) prop.deleteProperty(k);
-      else warnings++;
-    }
-  });
-  return warnings;
 }
 function processMail_(id, ocr) {
   const msg = step_('GMAIL_GET', () => gmailJson_(id));
@@ -425,7 +403,7 @@ function buildReport_(s,ingest,now) {
     .sort((a,b)=>order[a.flag]-order[b.flag] || String(a.due).localeCompare(String(b.due)));
   const lines=summary.slice(0,35).map(x=>[x.flag,x.type,x.due || 'nincs határidő',x.amount === '' ? '' : x.amount+' '+x.currency,x.subject].filter(Boolean).join(' | '));
   if (summary.length>35) lines.push('További tételek: '+(summary.length-35));
-  if (ingest.failed || ingest.partial || ingest.scanError || ingest.temp) lines.unshift('A beolvasás nem teljes. Ellenőrizd az Apps Script futási naplóját. Hibák: '+ingest.failed+'; függő OCR-takarítás: '+ingest.temp+'.');
+  if (ingest.failed || ingest.partial || ingest.scanError) lines.unshift('A beolvasás nem teljes. Ellenőrizd az Apps Script futási naplóját. Hibák: '+ingest.failed+'.');
   return {count:summary.length, body:lines.length ? 'Számlaőr – '+now+'\n\n'+lines.join('\n')+
     '\n\nNyilvántartás: '+s.book.getUrl()+'\nCsak ellenőrzött számlát fizess. A rendezett tételeket jelöld a táblázatban.' : ''};
 }
@@ -435,18 +413,16 @@ function processSzamlaor_(options) {
   try {
     const s = state_();
     const now = Utilities.formatDate(new Date(),SO.zone,'yyyy-MM-dd');
-    const temp = cleanupOcr_(s.prop);
     let ingest;
     try { ingest=scan_(s); }
     catch (e) { ingest={added:0,failed:1,skipped:0,partial:true,scanError:true,errors:{['SCAN:'+errorCode_(e)]:1}}; }
-    ingest.temp=temp;
     SpreadsheetApp.flush();
     const report=buildReport_(s,ingest,now);
     if (options.send && report.body && s.prop.getProperty('SZO_LAST_NOTICE')!==now) {
       MailApp.sendEmail({to:s.email,subject:'Számlaőr – határidők és ellenőrzések',body:report.body});
       s.prop.setProperty('SZO_LAST_NOTICE',now);
     }
-    const result={decoder:'pdf-v3',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
+    const result={decoder:'gemini-pdf-v1',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
       pendingReviewOrDue:report.count,sheet:s.book.getUrl()};
     console.log(JSON.stringify(result));
     return result;

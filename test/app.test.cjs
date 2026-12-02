@@ -10,8 +10,8 @@ const HEADER=['Gmail ID','Rögzítve','Feladó','Tárgy','Típus','Számlaszám'
 const str='Fizetési határidő: 2026. 12. 03.\nFizetendő: 11 145 Ft\nSzámlaszám: TSZ-1234';
 const part=(s,mimeType='text/plain')=>({mimeType,body:{data:Buffer.from(s).toString('base64url'),size:Buffer.byteLength(s)}});
 const msg=(id,payload=part(str),labelIds=[],subject='Számla')=>({id,threadId:'thread-'+id,labelIds,payload:{...payload,headers:[{name:'Subject',value:subject},{name:'From',value:'Teszt <billing@example.test>'}]}});
-function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false, failBlob=false, bodyAttachment=null, pdfText=str, pdfDoc=null}={}) {
-  const values=[HEADER], mail=[], deleted=[], calls=[],requests=[];
+function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false, failBlob=false, bodyAttachment=null, pdfText=str, geminiKey='synthetic-key-for-tests-only', geminiModel='', geminiStatus=200, geminiResponse=null}={}) {
+  const values=[HEADER], mail=[], calls=[],requests=[], gemini=[];
   const props=new Map([['SZO_SHEET','sheet'],['SZO_OWNER','owner@example.test'],['SZO_OCR',String(ocr)]]);
   const prop={getProperty:k=>props.get(k),setProperty:(k,v)=>props.set(k,v),getProperties:()=>Object.fromEntries(props),deleteProperty:k=>props.delete(k)};
   const tab={getLastRow:()=>values.length,appendRow:r=>{if(failWrite) throw Error('Data validation: leak@example.invalid'); values.push(r);},
@@ -24,7 +24,18 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, fail
         get:(_who,id)=>{if(failGet)throw Error('403 Permission denied: leak@example.invalid'); return data.find(d=>d.id===id);}}}},
     ScriptApp:{getOAuthToken:()=> 'synthetic-token'},
     UrlFetchApp:{fetch:(u,opts)=>{
-      const url=new URL(u); requests.push([url.pathname,url.search,opts.followRedirects]);
+      const url=new URL(u);
+      if(url.origin==='https://generativelanguage.googleapis.com') {
+        gemini.push([url.pathname,url.search,opts]);
+        assert.equal(opts.headers['x-goog-api-key'],geminiKey);
+        assert.equal(opts.followRedirects,false);
+        const info={supportedGenerationMethods:['generateContent']};
+        const payload=opts.method==='get' ? info : geminiResponse || {candidates:[{finishReason:'STOP',content:{parts:[{
+          text:JSON.stringify({headingLines:[], identityLines:[], amountLines:String(Array.isArray(pdfText) ? pdfText.shift() : pdfText).split('\n'), paymentLines:[]}),
+        }]}}]};
+        return {getResponseCode:()=>geminiStatus,getContentText:()=>JSON.stringify(payload)};
+      }
+      requests.push([url.pathname,url.search,opts.followRedirects]);
       assert.equal(url.origin,'https://gmail.googleapis.com');
       assert.equal(opts.headers.Authorization,'Bearer synthetic-token');
       const path=url.pathname.split('/').filter(Boolean);
@@ -34,19 +45,20 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, fail
       }
       return {getResponseCode:()=>failGet ? 403 : 200,getContentText:()=>JSON.stringify(data.find(d=>d.id===path.at(-1)))};
     }},
-    Drive:{Files:{create:(metadata,blob)=>{assert.equal(blob.type,'application/pdf');return {id:'temporary'};},remove:id=>deleted.push(id)}},
-    Docs:{Documents:{get:()=>pdfDoc || ({body:{content:[{paragraph:{elements:[{textRun:{content:Array.isArray(pdfText) ? pdfText.shift() : pdfText}}]}}]}})}},
-    PropertiesService:{getUserProperties:()=>prop},
+    PropertiesService:{
+      getUserProperties:()=>prop,
+      getScriptProperties:()=>({getProperty:k=>k==='GEMINI_API_KEY'?geminiKey:k==='GEMINI_MODEL'?geminiModel:null}),
+    },
     SpreadsheetApp:{openById:()=>book,flush(){}},
     LockService:{getUserLock:()=>({tryLock:()=>true,releaseLock(){}})},
     MailApp:{sendEmail:args=>mail.push(args)},
-    Utilities:{formatDate:()=> '2026-12-02',base64DecodeWebSafe:s=>[...Buffer.from(s,'base64url')],
+    Utilities:{base64Encode:b=>Buffer.from(b).toString('base64'),formatDate:()=> '2026-12-02',base64DecodeWebSafe:s=>[...Buffer.from(s,'base64url')],
       newBlob:(b,type)=>{if(failBlob) throw Error('Service bridge error'); return {type,getDataAsString:()=>Buffer.from(b).toString('utf8')};},
       DigestAlgorithm:{SHA_256:'SHA_256'},
       computeDigest:(_a,b)=>[...crypto.createHash('sha256').update(Buffer.from(b)).digest()]},
   });
   vm.runInContext(core+'\n'+pdf+'\n'+app,context);
-  return {values, mail, deleted, calls, requests, setList:fn=>{context.Gmail.Users.Messages.list=fn;}, run:name=>vm.runInContext(name+'()',context)};
+  return {values, mail, calls, requests, gemini, setList:fn=>{context.Gmail.Users.Messages.list=fn;}, run:name=>vm.runInContext(name+'()',context)};
 }
 test('preview writes one deduplicated record without mail; no label is required',()=>{
   const m=setup({data:[msg('id1'), msg('id2',part(str),['SENT'])]});
@@ -79,16 +91,22 @@ test('service failures warn instead of silently reporting no bills',()=>{
     assert.match(m.mail[0].body,/beolvasás nem teljes/);
   }
 });
-test('PDF OCR reads app-created temporary document, deletes it, hashes source and confirms deadline',()=>{
+test('Gemini receives original PDF bytes and confirms a printed deadline',()=>{
   const m=setup({data:[msg('id1',part('%PDF-fake bytes','application/pdf'))],ocr:true});
   m.run('previewSzamlaor');
   assert.equal(m.values[1][8],'2026-12-03'); assert.equal(m.values[1][9],'NYITOTT');
-  assert.equal(m.values[1][12].length,64); assert.deepEqual(m.deleted,['temporary']);
+  assert.equal(m.values[1][12].length,64);
+  assert.equal(m.gemini.length,1);
+  const [path,query,opts]=m.gemini[0]; const sent=JSON.parse(opts.payload);
+  assert.equal(path,'/v1beta/models/gemini-3.5-flash-lite:generateContent');
+  assert.equal(query,''); assert.equal(sent.tools,undefined);
+  assert.equal(sent.contents[0].parts[0].inlineData.mimeType,'application/pdf');
+  assert.equal(Buffer.from(sent.contents[0].parts[0].inlineData.data,'base64').toString(),'%PDF-fake bytes');
 });
 test('OCR can be turned off; PDF stays in the review queue, not silently skipped',()=>{
   const m=setup({data:[msg('id1',part('%PDF-fake bytes','application/pdf'))],ocr:false});
   m.run('previewSzamlaor');
-  assert.equal(m.values[1][9],'ELLENŐRIZENDŐ'); assert.equal(m.deleted.length,0);
+  assert.equal(m.values[1][9],'ELLENŐRIZENDŐ'); assert.equal(m.gemini.length,0);
 });
 
 test('Gmail search candidates are filtered before document processing',()=>{
@@ -137,7 +155,7 @@ test('Hungarian UTF-8 invoice is read even when the Apps Script Blob bridge fail
   const text='Árvíztűrő tükörfúrógép.\n'+str;
   const m=setup({data:[msg('id1',part(text),[],'Új számla')],failBlob:true});
   const v=m.run('previewSzamlaor');
-  assert.equal(v.decoder,'pdf-v3'); assert.equal(v.failed,0); assert.equal(v.added,1);
+  assert.equal(v.decoder,'gemini-pdf-v1'); assert.equal(v.failed,0); assert.equal(v.added,1);
   assert.equal(m.values[1][8],'2026-12-03');
 });
 test('text body stored as a Gmail attachment is fetched and decoded',()=>{
@@ -210,7 +228,7 @@ test('PDF byte arrays retain the PDF signature and the decoded deadline',()=>{
   const m=setup({data:[msg('pdf-array',{mimeType:'application/pdf',body:{data:bytes,size:bytes.length}})]});
   const r=m.run('previewSzamlaor');
   assert.equal(r.added,1); assert.equal(r.failed,0);
-  assert.equal(m.values[1][8],'2026-12-03'); assert.deepEqual(m.deleted,['temporary']);
+  assert.equal(m.values[1][8],'2026-12-03'); assert.equal(m.gemini.length,1);
 });
 test('two actual PDF types are classified by content rather than PDF names; never payable when a receipt is present',()=>{
   const mime={mimeType:'multipart/mixed',parts:[
@@ -253,23 +271,21 @@ test('broker account-opening message is excluded even when attachments mention f
   const m=setup({data:[msg('broker',part('%PDF-policy','application/pdf'),[],'Üdvözöl a CFD-számla')]});
   const r=m.run('previewPdfIngestion');
   assert.equal(r.skipped,1); assert.equal(r.documentKinds.unknown,undefined);
-  assert.equal(m.deleted.length,0);
+  assert.equal(m.gemini.length,0);
 });
 test('PDF probe distinguishes OCR did not return text from text not recognized',()=>{
   const m=setup({data:[msg('empty',part('%PDF-blank','application/pdf')),msg('unknown',part('%PDF-unknown','application/pdf'))],
     pdfText:['','Arbitrary unstructured document content']});
   const r=m.run('previewPdfIngestion');
-  assert.equal(r.pdfFindings.OCR_EMPTY,1);assert.equal(r.pdfFindings.PDF_TEXT_UNCLASSIFIED,1);
+  assert.equal(r.pdfFindings.GEMINI_EMPTY,1);assert.equal(r.pdfFindings.PDF_TEXT_UNCLASSIFIED,1);
   assert.equal(r.failed,0); assert.equal(r.pdfWithId,0); assert.equal(r.pdfWithAmount,0);
 });
-test('Google Docs OCR table preserves a label and its value in nearby cells',()=>{
-  const paragraph=text=>({paragraph:{elements:[{textRun:{content:text+'\n'}}]}});
-  const c=x=>({content:[paragraph(x)]});
-  const pdfDoc={body:{content:[paragraph('SZÁMLA'),{table:{tableRows:[
-    {tableCells:[c('Számla sorszáma:'),c('SYNTH-1401')]},
-    {tableCells:[c('Fizetendő összeg:'),c('8 120 Ft')]},
-  ]}}]}};
-  const m=setup({data:[msg('table',part('%PDF-table','application/pdf'))],pdfDoc});
+test('Gemini combines a table label and its value without losing invoice ID or total',()=>{
+  const geminiResponse={candidates:[{finishReason:'STOP',content:{parts:[{text:JSON.stringify({
+    headingLines:['SZÁMLA'],identityLines:['Számla sorszáma: SYNTH-1401'],
+    amountLines:['Fizetendő összeg: 8 120 Ft'],paymentLines:[],
+  })}]}}]};
+  const m=setup({data:[msg('table',part('%PDF-table','application/pdf'))],geminiResponse});
   const r=m.run('previewPdfIngestion');
   assert.equal(r.pdfWithId,1); assert.equal(r.pdfWithAmount,1); assert.equal(r.documentKinds.invoice,1);
 });
@@ -282,4 +298,41 @@ test('unknown PDF totals never inflate recognized invoice counters',()=>{
   assert.equal(r.pdfWithAmount,0);
   assert.equal(r.amountLayouts.LABEL_WITHOUT_VALUE,1);
   assert.equal(r.pdfFindings.PDF_AMOUNT_MISSING,1);
+});
+test('connection check uses Script Properties without Gmail, PDF bytes, emails or sheet writes',()=>{
+  const m=setup({geminiModel:'gemini-3.8-flash'});
+  const r=m.run('testGeminiConnection');
+  assert.equal(r.ok,true); assert.equal(r.model,'gemini-3.8-flash');
+  assert.equal(m.calls.length,0); assert.equal(m.requests.length,0); assert.equal(m.mail.length,0); assert.equal(m.values.length,1);
+  assert.equal(m.gemini[0][0],'/v1beta/models/gemini-3.8-flash');
+  assert.equal(m.gemini[0][2].payload,undefined);
+  assert.doesNotMatch(JSON.stringify(r),/synthetic-key/);
+});
+test('a missing script property blocks PDF preview before any API reads or writes',()=>{
+  const m=setup({geminiKey:''});
+  const r=m.run('previewPdfIngestion');
+  assert.equal(r.errors['GEMINI:KEY_MISSING'],1);
+  assert.equal(m.gemini.length,0);assert.equal(m.calls.length,0);assert.equal(m.values.length,1);
+});
+test('a URL-like model name cannot redirect the configured secret',()=>{
+  const m=setup({geminiModel:'../../example.invalid'});
+  const r=m.run('testGeminiConnection');
+  assert.equal(r.error,'MODEL_INVALID'); assert.equal(m.gemini.length,0);
+});
+test('Gemini quota errors preserve manual review without returning model response or the key',()=>{
+  const m=setup({data:[msg('id1',part('%PDF-invoice','application/pdf'))],geminiStatus:429,geminiResponse:{error:{message:'do not print'} }});
+  const r=m.run('previewPdfIngestion');
+  assert.equal(r.pdfFindings['GEMINI:QUOTA'],1); assert.equal(r.review,1); assert.equal(r.withAmount,0);
+  assert.doesNotMatch(JSON.stringify(r),/synthetic-key|do not print/);
+});
+test('a partial or malformed model response is never accepted as a PDF amount',()=>{
+  for (const [geminiResponse,why] of [
+    [{candidates:[{finishReason:'MAX_TOKENS',content:{parts:[{text:'{}'}]}}]},'OUTPUT_LIMIT'],
+    [{candidates:[{finishReason:'STOP',content:{parts:[{text:'{"headingLines":[],"identityLines":[],"amountLines":["Amount due: $120 USD"],"paymentLines":[],"unexpected":true}'}]}}]},'INVALID_SCHEMA'],
+  ]) {
+    const m=setup({data:[msg('id1',part('%PDF-invoice','application/pdf'))],geminiResponse});
+    const r=m.run('previewPdfIngestion');
+    assert.equal(r.pdfFindings['GEMINI:'+why],1);
+    assert.equal(r.withAmount,0);
+  }
 });
