@@ -52,6 +52,7 @@ const SzamlaCore = (() => {
     const subject=flat(email.subject);
     const body=quotedTail(email.text).slice(0,20000);
     return /(?:^\s*(?:your receipt from|payment receipt|receipt for)|számlakivonat|hírlevél|newsletter|kibocsátói regisztráció|regisztráció.{0,30}(?:törlése|megszűnése)|(?:sikeres|sikertelen|visszaigazolt)\s+(?:bankkártyás\s+|online\s+)?(?:számla\s*)?fizetés|fizetés visszaigazolása|payment (?:received|failed|confirmation|successful|declined)|(?:banki|tranzakciós) értesítő)/iu.test(subject)
+      || (/(?:CFD|értékpapír|befektetési)[ -]számla\b/iu.test(subject) && /üdvözöl|megnyílt|számlanyitás|szerződési feltételek/iu.test(subject))
       || (/(?:fiókodba|fiókjába)\s+beérkező.{0,70}száml[áa]/iu.test(flat(body))
       && /(?:ezt követően|átirányítva|átállás|közvetlenül küld)/iu.test(body)
       && !documentId(body) && currencyAmount(body)[0]==='');

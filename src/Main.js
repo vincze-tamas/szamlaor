@@ -36,7 +36,7 @@ function previewSzamlaor() {
 /** Private validation of the PDF importer, without Sheet writes or reminders. */
 function previewPdfIngestion() {
   const started=Date.now();
-  const out={decoder:'pdf-v1',scanned:0,skipped:0,failed:0,review:0,withAmount:0,withId:0,documentKinds:{},errors:{},partial:false};
+  const out={decoder:'pdf-v2',scanned:0,skipped:0,failed:0,review:0,withAmount:0,withId:0,pdfWithAmount:0,pdfWithId:0,documentKinds:{},pdfFindings:{},errors:{},partial:false};
   const page=Gmail.Users.Messages.list('me',{q:'newer_than:45d has:attachment filename:pdf -in:trash -in:spam -in:sent -in:drafts '+SO.candidateQuery,
     maxResults:12,includeSpamTrash:false});
   for (const stub of page.messages || []) {
@@ -48,6 +48,9 @@ function previewPdfIngestion() {
       const kind=row.documentKind || 'unknown';
       out.documentKinds[kind]=(out.documentKinds[kind]||0)+1;
       if(row.invoice.status==='ELLENŐRIZENDŐ')out.review++;
+      if(row.pdfAmount)out.pdfWithAmount++;
+      if(row.pdfId)out.pdfWithId++;
+      for(const reason of row.pdfFindings || []) out.pdfFindings[reason]=(out.pdfFindings[reason]||0)+1;
       if(row.invoice.amount!=='' && row.invoice.currency)out.withAmount++;
       if(row.invoice.invoiceNo)out.withId++;
     } catch (e) {
@@ -195,7 +198,7 @@ function gmailJson_(messageId, attachmentId='') {
 }
 function emailParts_(p, dst, messageId, depth=0) {
   if (!p) return;
-  if (depth>24) { dst.bodyErrors.push('NESTING_LIMIT'); return; }
+  if (depth>24) { dst.bodyErrors.push({stage:'MIME_BODY',reason:'NESTING_LIMIT'}); return; }
   if (p.mimeType === 'message/rfc822') { dst.unknownDocs = true; return; }
   const mime = String(p.mimeType || '').toLowerCase();
   const pdfName = /\.pdf$/i.test(p.filename || '');
@@ -230,28 +233,32 @@ function docsText_(doc) {
     if (Array.isArray(node)) return node.map(walk).join('');
     if (!node || typeof node !== 'object') return '';
     if (node.textRun) return node.textRun.content || '';
-    return ['content','paragraph','elements','table','tableRows','tableCells','tableOfContents']
+    if (Array.isArray(node.tableRows)) return node.tableRows.map(walk).join('');
+    if (Array.isArray(node.tableCells)) return node.tableCells.map(x=>walk(x).trim()).join('    ')+'\n';
+    return ['content','paragraph','elements','table','tableOfContents']
       .map(k=>walk(node[k])).join('');
   }
   return walk(doc.body);
 }
 function readPdf_(messageId,p,ocr) {
-  if (!p.body || p.body.size > SO.maxPdf) return {notice:'A PDF túl nagy vagy nem hozzáférhető.'};
+  if (!p.body || p.body.size > SO.maxPdf) return {code:'PDF_SIZE_OR_MISSING',notice:'A PDF túl nagy vagy nem hozzáférhető.'};
   const source = p.body.attachmentId ? gmailJson_(messageId,p.body.attachmentId) : p.body;
   const bytes = wireBytes_(source?.data,SO.maxPdf);
-  if (bytes.slice(0,5).map(b=>String.fromCharCode(b)).join('') !== '%PDF-') return {notice:'A csatolmány nem felismerhető PDF.'};
+  if (bytes.slice(0,5).map(b=>String.fromCharCode(b)).join('') !== '%PDF-') return {code:'PDF_SIGNATURE',notice:'A csatolmány nem felismerhető PDF.'};
   const signed = bytes.map(b=>b>127 ? b-256 : b);
   const hash = digestHex_(signed);
-  if (!ocr) return {hash, notice:'PDF, amelyet az OCR bekapcsolásáig kézzel kell ellenőrizni.'};
+  if (!ocr) return {hash,code:'OCR_DISABLED',notice:'PDF, amelyet az OCR bekapcsolásáig kézzel kell ellenőrizni.'};
   let docId;
+  let phase='OCR_CONVERT';
   try {
     const temp = Drive.Files.create({name:'Szamlaor OCR ' + hash.slice(0,12),mimeType:'application/vnd.google-apps.document'},
       Utilities.newBlob(signed,'application/pdf','invoice.pdf'),{ocrLanguage:'hu',fields:'id'});
     docId = temp.id;
+    phase='OCR_READ';
     const value = docsText_(Docs.Documents.get(docId));
-    return value.trim() ? {hash,text:value} : {hash,notice:'A PDF-ből nem olvasható ki szöveg.'};
-  } catch (_) {
-    return {hash,notice:'A PDF beolvasása sikertelen, ellenőrizd az eredetit.'};
+    return value.trim() ? {hash,text:value} : {hash,code:'OCR_EMPTY',notice:'A PDF-ből nem olvasható ki szöveg.'};
+  } catch (e) {
+    return {hash,code:phase+':'+errorCode_(e),notice:'A PDF beolvasása sikertelen, ellenőrizd az eredetit.'};
   } finally {
     if (docId) try { Drive.Files.remove(docId); }
     catch (_) {
@@ -299,7 +306,7 @@ function processMail_(id, ocr) {
   if (parts.files.length <= 5) for (const file of parts.files) {
     let candidate;
     try { candidate = step_('PDF_ATTACHMENT', () => readPdf_(id,file,ocr)); }
-    catch (e) { candidate = {notice:'A PDF-csatolmány nem volt olvasható (' + e.reason + '); ellenőrizd az eredetit.'}; }
+    catch (e) { candidate = {code:'PDF_ATTACHMENT:'+e.reason,notice:'A PDF-csatolmány nem volt olvasható (' + e.reason + '); ellenőrizd az eredetit.'}; }
     if (candidate.text) candidate.document = step_('PDF_PARSE',()=>SzamlaPdf.extract(candidate.text,file.filename,SzamlaCore));
     docs.push(candidate);
   }
@@ -322,7 +329,14 @@ function processMail_(id, ocr) {
     !parts.files.length && /(?:számla (?:megtekintése|letöltése)|view (?:your )?invoice|download (?:your )?invoice|számlaértesítő|fizessen online)/iu.test(email.subject + ' ' + email.text) ? 'Számlalink lehet a levélben; a rendszer nem nyit meg linket.' : '',
   ].filter(Boolean).join(' ');
   const p = step_('PARSE', () => SzamlaCore.extract(email,'',note,['invoice','proforma','credit'].includes(kind)?selected.document:null));
+  const findings=new Set(docs.map(x=>x.code || (x.document?.kind==='unknown' ? 'PDF_TEXT_UNCLASSIFIED' : '')).filter(Boolean));
+  if (bills.length===1 && !selected.document.documentNo) findings.add('PDF_ID_MISSING');
+  if (bills.length===1 && selected.document.amount===null) findings.add('PDF_AMOUNT_MISSING');
+  if (bills.length>1) findings.add('MULTIPLE_BILLS');
+  if (parts.files.length>5) findings.add('PDF_COUNT_LIMIT');
   return {outcome: 'candidate', invoice:p, hash:selected.hash || '', threadId:msg.threadId, documentKind:kind || '',
+    pdfAmount:selected.document?.amount!==null && selected.document?.amount!==undefined,
+    pdfId:!!selected.document?.documentNo,pdfFindings:[...findings],
     documentCount:bills.length, documentIssueDate:selected.document?.issueDate || ''};
 }
 function importOne_(id, s, rows, ocr) {
@@ -428,7 +442,7 @@ function processSzamlaor_(options) {
       MailApp.sendEmail({to:s.email,subject:'Számlaőr – határidők és ellenőrzések',body:report.body});
       s.prop.setProperty('SZO_LAST_NOTICE',now);
     }
-    const result={decoder:'pdf-v1',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
+    const result={decoder:'pdf-v2',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
       pendingReviewOrDue:report.count,sheet:s.book.getUrl()};
     console.log(JSON.stringify(result));
     return result;

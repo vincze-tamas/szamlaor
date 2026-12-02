@@ -10,7 +10,7 @@ const HEADER=['Gmail ID','Rögzítve','Feladó','Tárgy','Típus','Számlaszám'
 const str='Fizetési határidő: 2026. 12. 03.\nFizetendő: 11 145 Ft\nSzámlaszám: TSZ-1234';
 const part=(s,mimeType='text/plain')=>({mimeType,body:{data:Buffer.from(s).toString('base64url'),size:Buffer.byteLength(s)}});
 const msg=(id,payload=part(str),labelIds=[],subject='Számla')=>({id,threadId:'thread-'+id,labelIds,payload:{...payload,headers:[{name:'Subject',value:subject},{name:'From',value:'Teszt <billing@example.test>'}]}});
-function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false, failBlob=false, bodyAttachment=null, pdfText=str}={}) {
+function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false, failBlob=false, bodyAttachment=null, pdfText=str, pdfDoc=null}={}) {
   const values=[HEADER], mail=[], deleted=[], calls=[],requests=[];
   const props=new Map([['SZO_SHEET','sheet'],['SZO_OWNER','owner@example.test'],['SZO_OCR',String(ocr)]]);
   const prop={getProperty:k=>props.get(k),setProperty:(k,v)=>props.set(k,v),getProperties:()=>Object.fromEntries(props),deleteProperty:k=>props.delete(k)};
@@ -35,7 +35,7 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, fail
       return {getResponseCode:()=>failGet ? 403 : 200,getContentText:()=>JSON.stringify(data.find(d=>d.id===path.at(-1)))};
     }},
     Drive:{Files:{create:(metadata,blob)=>{assert.equal(blob.type,'application/pdf');return {id:'temporary'};},remove:id=>deleted.push(id)}},
-    Docs:{Documents:{get:()=>({body:{content:[{paragraph:{elements:[{textRun:{content:Array.isArray(pdfText) ? pdfText.shift() : pdfText}}]}}]}})}},
+    Docs:{Documents:{get:()=>pdfDoc || ({body:{content:[{paragraph:{elements:[{textRun:{content:Array.isArray(pdfText) ? pdfText.shift() : pdfText}}]}}]}})}},
     PropertiesService:{getUserProperties:()=>prop},
     SpreadsheetApp:{openById:()=>book,flush(){}},
     LockService:{getUserLock:()=>({tryLock:()=>true,releaseLock(){}})},
@@ -137,7 +137,7 @@ test('Hungarian UTF-8 invoice is read even when the Apps Script Blob bridge fail
   const text='Árvíztűrő tükörfúrógép.\n'+str;
   const m=setup({data:[msg('id1',part(text),[],'Új számla')],failBlob:true});
   const v=m.run('previewSzamlaor');
-  assert.equal(v.decoder,'pdf-v1'); assert.equal(v.failed,0); assert.equal(v.added,1);
+  assert.equal(v.decoder,'pdf-v2'); assert.equal(v.failed,0); assert.equal(v.added,1);
   assert.equal(m.values[1][8],'2026-12-03');
 });
 test('text body stored as a Gmail attachment is fetched and decoded',()=>{
@@ -248,4 +248,28 @@ test('PDF-only dry-run never sends or writes a spreadsheet row and fixes authent
   assert.equal(r.scanned,1);assert.equal(r.failed,0);assert.equal(r.withAmount,1);assert.equal(r.withId,1);
   assert.equal(r.documentKinds.invoice,1);assert.equal(m.values.length,1);assert.equal(m.mail.length,0);
   assert.equal(m.requests.length,1);assert.deepEqual(m.requests[0],['/gmail/v1/users/me/messages/audit','?format=full',false]);
+});
+test('broker account-opening message is excluded even when attachments mention financial accounts',()=>{
+  const m=setup({data:[msg('broker',part('%PDF-policy','application/pdf'),[],'Üdvözöl a CFD-számla')]});
+  const r=m.run('previewPdfIngestion');
+  assert.equal(r.skipped,1); assert.equal(r.documentKinds.unknown,undefined);
+  assert.equal(m.deleted.length,0);
+});
+test('PDF probe distinguishes OCR did not return text from text not recognized',()=>{
+  const m=setup({data:[msg('empty',part('%PDF-blank','application/pdf')),msg('unknown',part('%PDF-unknown','application/pdf'))],
+    pdfText:['','Arbitrary unstructured document content']});
+  const r=m.run('previewPdfIngestion');
+  assert.equal(r.pdfFindings.OCR_EMPTY,1);assert.equal(r.pdfFindings.PDF_TEXT_UNCLASSIFIED,1);
+  assert.equal(r.failed,0); assert.equal(r.pdfWithId,0); assert.equal(r.pdfWithAmount,0);
+});
+test('Google Docs OCR table preserves a label and its value in nearby cells',()=>{
+  const paragraph=text=>({paragraph:{elements:[{textRun:{content:text+'\n'}}]}});
+  const c=x=>({content:[paragraph(x)]});
+  const pdfDoc={body:{content:[paragraph('SZÁMLA'),{table:{tableRows:[
+    {tableCells:[c('Számla sorszáma:'),c('SYNTH-1401')]},
+    {tableCells:[c('Fizetendő összeg:'),c('8 120 Ft')]},
+  ]}}]}};
+  const m=setup({data:[msg('table',part('%PDF-table','application/pdf'))],pdfDoc});
+  const r=m.run('previewPdfIngestion');
+  assert.equal(r.pdfWithId,1); assert.equal(r.pdfWithAmount,1); assert.equal(r.documentKinds.invoice,1);
 });

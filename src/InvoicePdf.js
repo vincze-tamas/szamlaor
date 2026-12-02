@@ -32,7 +32,11 @@ const SzamlaPdf = (() => {
   }
   function captureId(text, label) {
     const re=new RegExp('(?:'+label+')'+'[ :#\\t]*([\\p{L}\\d][\\p{L}\\d._/-]{2,45})','iu');
-    return tokenId(text.match(re)?.[1]);
+    const inline=tokenId(text.match(re)?.[1]);
+    if(inline) return inline;
+    const split=new RegExp('(?:'+label+')'+'[ :#\\t]*\\n[\\t ]*([\\p{L}\\d][\\p{L}\\d._/-]{2,45})'+'[ \\t]*(?:\\n|$)','iu');
+    const onNext=tokenId(text.match(split)?.[1]);
+    return /^(?:\d{4}[.\/-]\d{1,2}[.\/-]\d{1,2}|\d+[.]\d{2})$/u.test(onNext) ? '' : onNext;
   }
   function dateValue(s, core) {
     const m=s.match(/^\s*(\d{4}[.\-/]\s*\d{1,2}[.\-/]\s*\d{1,2}|\d{1,2}[.\-/]\s*\d{1,2}[.\-/]\s*\d{4})(?!\d)/);

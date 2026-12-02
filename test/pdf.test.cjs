@@ -66,3 +66,9 @@ test('PDF amount and mail disagreement never produce a payable row',()=>{
   const x=core.extract({subject:'Invoice',from:'billing@example.invalid',text:'Amount due: 27.00 USD. Due date: 2026-03-19'},'','',d);
   assert.equal(x.amount,'');assert.equal(x.status,'ELLENŐRIZENDŐ');
 });
+test('OCR split-line labels recover document ID without treating a date as an ID',()=>{
+  const d=pdf.extract('Invoice\nInvoice number:\nMOCK-3102\nAmount Due:\n21.50 EUR','mock.pdf',core);
+  assert.equal(d.documentNo,'MOCK-3102'); assert.equal(d.amount,21.5);
+  const x=pdf.extract('Invoice\nInvoice number:\n2026-03-19\nAmount Due:\n21.50 EUR','mock.pdf',core);
+  assert.equal(x.documentNo,'');
+});
