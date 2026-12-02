@@ -124,7 +124,7 @@ test('Hungarian UTF-8 invoice is read even when the Apps Script Blob bridge fail
   const text='Árvíztűrő tükörfúrógép.\n'+str;
   const m=setup({data:[msg('id1',part(text),[],'Új számla')],failBlob:true});
   const v=m.run('previewSzamlaor');
-  assert.equal(v.decoder,'mime-v2'); assert.equal(v.failed,0); assert.equal(v.added,1);
+  assert.equal(v.decoder,'mime-v3'); assert.equal(v.failed,0); assert.equal(v.added,1);
   assert.equal(m.values[1][8],'2026-12-03');
 });
 test('text body stored as a Gmail attachment is fetched and decoded',()=>{
@@ -150,4 +150,52 @@ test('unreadable only body is routed safely, and no mail text is logged in the r
   assert.equal(m.values[1][9],'ELLENŐRIZENDŐ');
   assert.equal(r.errors['MIME_BODY:DECODE'],1);
   assert.doesNotMatch(JSON.stringify(r),/secret@example/);
+});
+test('Apps Script-shaped signed byte-array and boxed string bodies are both read',()=>{
+  const text='Árvíztűrő tükörfúrógép.\n'+str;
+  const bytes=[...Buffer.from(text)].map(x=>x>127 ? x-256 : x);
+  const wrapped=Object.assign({length:bytes.length},bytes);
+  const m=setup({data:[
+    msg('array',{mimeType:'text/plain',body:{data:wrapped,size:bytes.length}}),
+    msg('boxed',{mimeType:'text/plain',body:{data:new String(Buffer.from(str.replace('TSZ-1234','TSZ-1235')).toString('base64url'))}}),
+  ],failBlob:true});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.added,2); assert.equal(r.failed,0);
+  assert.equal(m.values[1][8],'2026-12-03'); assert.equal(m.values[2][5],'TSZ-1235');
+});
+test('separately fetched text supports signed byte-array results',()=>{
+  const bytes=[...Buffer.from(str)].map(b=>b>127 ? b-256 : b);
+  const m=setup({data:[msg('remote',{mimeType:'text/plain',body:{attachmentId:'text-part',size:bytes.length}},[],'Értesítés')],
+    bodyAttachment:{data:bytes},failBlob:true});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.added,1); assert.equal(r.failed,0); assert.equal(m.values[1][9],'NYITOTT');
+});
+test('missing Gmail body and usable snippet yields review only, not a due date',()=>{
+  const m=setup({data:[{
+    ...msg('stub',{mimeType:'text/plain',body:{attachmentId:'missing',size:100}},[],'Értesítés'),
+    snippet:str,
+  }],bodyAttachment:{}});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.added,1); assert.equal(r.failed,0);
+  assert.equal(m.values[1][9],'ELLENŐRIZENDŐ');
+  assert.equal(m.values[1][8],''); assert.equal(m.values[1][6],'');
+  assert.match(m.values[1][10],/BODY_MISSING/);
+});
+test('missing external body without a good snippet remains an explicit failure',()=>{
+  const m=setup({data:[msg('empty',{mimeType:'text/plain',body:{attachmentId:'missing',size:100}},[],'Értesítés')],bodyAttachment:{}});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.added,0); assert.equal(r.errors['BODY_ATTACHMENT:BODY_MISSING'],1);
+});
+test('usable inline body wins when the external attachment reference is stale',()=>{
+  const p=part(str); p.body.attachmentId='stale';
+  const m=setup({data:[msg('mixed',p,[],'Értesítés')]});
+  assert.equal(m.run('previewSzamlaor').added,1);
+  assert.equal(m.values[1][9],'NYITOTT');
+});
+test('PDF byte arrays retain the PDF signature and the decoded deadline',()=>{
+  const bytes=[...Buffer.from('%PDF-synthetic')];
+  const m=setup({data:[msg('pdf-array',{mimeType:'application/pdf',body:{data:bytes,size:bytes.length}})]});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.added,1); assert.equal(r.failed,0);
+  assert.equal(m.values[1][8],'2026-12-03'); assert.deepEqual(m.deleted,['temporary']);
 });

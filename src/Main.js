@@ -88,11 +88,6 @@ function noteError_(obj,stage,reason) {
   const key = stage + ':' + reason;
   obj[key] = (obj[key] || 0) + 1;
 }
-function b64_(data) {
-  const s = String(data || '');
-  if (!s) return [];
-  return Utilities.base64DecodeWebSafe(s + '='.repeat((4-s.length%4)%4));
-}
 function htmlPlain_(html) {
   return html.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi,' ')
     .replace(/<(?:br\b[^>]*|\/(?:p|tr|div|li))>/gi,'\n').replace(/<[^>]*>/g,' ')
@@ -103,12 +98,31 @@ function htmlPlain_(html) {
     });
 }
 /** Base64url and UTF-8 mail decoding without Apps Script's Blob byte-array bridge. */
-function bodyBytes_(data) {
-  const clean = String(data || '').replace(/[\r\n\t ]+/g,'');
-  if (clean.length > 360000) throw Error('Body too large');
-  if (!/^[A-Za-z0-9+/_-]*={0,2}$/.test(clean)) throw Error('Invalid base64');
+function wireBytes_(data,limit) {
+  function fail(reason) { throw {stage:'MIME_BODY',reason}; }
+  if (data===undefined || data===null || data==='') fail('BODY_MISSING');
+  if (typeof data==='object' && Object.prototype.toString.call(data)!=='[object String]') {
+    // Apps Script interop may expose signed byte arrays or indexed byte-array objects.
+    if (!Array.isArray(data) && typeof data.length!=='number') fail('BODY_TYPE');
+    const size=data.length;
+    if (!Number.isSafeInteger(size) || size<0) fail('BODY_TYPE');
+    if (size>limit) fail('BODY_LIMIT');
+    if (!size) fail('BODY_EMPTY');
+    const decoded=[];
+    for (let i=0;i<size;i++) {
+      const value=data[i];
+      if (!Number.isInteger(value) || value < -128 || value > 255) fail('BODY_TYPE');
+      decoded.push(value & 255);
+    }
+    return decoded;
+  }
+  if (typeof data!=='string' && Object.prototype.toString.call(data)!=='[object String]') fail('BODY_TYPE');
+  const clean=String(data).replace(/[\r\n\t ]+/g,'');
+  if (!clean) fail('BODY_EMPTY');
+  if (clean.length>Math.ceil(limit/3)*4) fail('BODY_LIMIT');
+  if (!/^[A-Za-z0-9+/_-]*={0,2}$/.test(clean)) fail('DECODE');
   const body = clean.replace(/=+$/,'').replace(/-/g,'+').replace(/_/g,'/');
-  if (body.length % 4 === 1 || (clean.includes('=') && clean.length % 4 !== 0)) throw Error('Invalid base64 padding');
+  if (body.length % 4 === 1 || (clean.includes('=') && clean.length % 4 !== 0)) fail('DECODE');
   const alpha='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   const bytes=[];
   let acc=0,bits=0;
@@ -117,11 +131,12 @@ function bodyBytes_(data) {
     if (bits>=8) { bits-=8; bytes.push((acc>>>bits)&255); }
     acc&=(1<<bits)-1;
   }
-  if (acc!==0) throw Error('Invalid base64 tail');
+  if (acc!==0) fail('DECODE');
+  if (bytes.length>limit) fail('BODY_LIMIT');
   return bytes;
 }
 function bodyText_(data, charset) {
-  const bytes=bodyBytes_(data);
+  const bytes=wireBytes_(data,262144);
   const c=String(charset || 'utf-8').toLowerCase();
   if (/^(?:iso-8859-[12]|windows-12(?:50|52))$/.test(c)) {
     const signed=bytes.map(b=>b>127 ? b-256 : b);
@@ -151,16 +166,19 @@ function emailParts_(p, dst, messageId, depth=0) {
   else if (!p.filename && (mime==='text/plain' || mime==='text/html') && p.body && (p.body.data || p.body.attachmentId)) {
     try {
       if (p.body.size>262144) throw {stage:'MIME_BODY',reason:'BODY_LIMIT'};
-      const original=p.body.attachmentId
-        ? step_('BODY_ATTACHMENT', () => Gmail.Users.Messages.Attachments.get('me',messageId,p.body.attachmentId))
-        : p.body;
-      const raw=original?.data;
-      if (typeof raw!=='string' || !raw) throw {stage:'MIME_BODY',reason:'NO_BODY_DATA'};
       const contentType=pickHeaders_(p.headers,['content-type'])['content-type'] || '';
       const charset=contentType.match(/charset\s*=\s*["']?([\w-]+)/i)?.[1];
-      dst[mime==='text/plain' ? 'plain' : 'html'].push(bodyText_(raw,charset));
+      let value;
+      try { value=bodyText_(p.body.data,charset); }
+      catch (inlineError) {
+        if (!p.body.attachmentId) throw inlineError;
+        const remote=step_('BODY_ATTACHMENT', () => Gmail.Users.Messages.Attachments.get('me',messageId,p.body.attachmentId));
+        try { value=bodyText_(remote?.data,charset); }
+        catch (e) { throw {stage:'BODY_ATTACHMENT',reason:e.reason || (e.name==='URIError' ? 'UTF8' : errorCode_(e))}; }
+      }
+      dst[mime==='text/plain' ? 'plain' : 'html'].push(value);
     } catch (e) {
-      dst.bodyErrors.push(e.stage ? e.stage+':'+e.reason : (e.name==='URIError' ? 'UTF8' : errorCode_(e)));
+      dst.bodyErrors.push({stage:e.stage || 'MIME_BODY',reason:e.reason || (e.name==='URIError' ? 'UTF8' : errorCode_(e))});
     }
   }
   if (Array.isArray(p.parts)) p.parts.forEach(c=>emailParts_(c,dst,messageId,depth+1));
@@ -182,15 +200,15 @@ function docsText_(doc) {
 function readPdf_(messageId,p,ocr) {
   if (!p.body || p.body.size > SO.maxPdf) return {notice:'A PDF túl nagy vagy nem hozzáférhető.'};
   const source = p.body.attachmentId ? Gmail.Users.Messages.Attachments.get('me',messageId,p.body.attachmentId) : p.body;
-  const bytes = b64_(source.data);
-  if (!bytes.length || bytes.length > SO.maxPdf) return {notice:'A PDF üres vagy túl nagy.'};
+  const bytes = wireBytes_(source?.data,SO.maxPdf);
   if (bytes.slice(0,5).map(b=>String.fromCharCode(b)).join('') !== '%PDF-') return {notice:'A csatolmány nem felismerhető PDF.'};
-  const hash = digestHex_(bytes);
+  const signed = bytes.map(b=>b>127 ? b-256 : b);
+  const hash = digestHex_(signed);
   if (!ocr) return {hash, notice:'PDF, amelyet az OCR bekapcsolásáig kézzel kell ellenőrizni.'};
   let docId;
   try {
     const temp = Drive.Files.create({name:'Szamlaor OCR ' + hash.slice(0,12),mimeType:'application/vnd.google-apps.document'},
-      Utilities.newBlob(bytes,'application/pdf','invoice.pdf'),{ocrLanguage:'hu',fields:'id'});
+      Utilities.newBlob(signed,'application/pdf','invoice.pdf'),{ocrLanguage:'hu',fields:'id'});
     docId = temp.id;
     const value = docsText_(Docs.Documents.get(docId));
     return value.trim() ? {hash,text:value} : {hash,notice:'A PDF-ből nem olvasható ki szöveg.'};
@@ -227,9 +245,15 @@ function importOne_(id, s, rows, ocr) {
     const text = parts.plain.join('\n') || htmlPlain_(parts.html.join('\n'));
     return {email:{subject:h.subject,from:h.from,text},parts};
   });
-  const isCandidate = step_('CANDIDATE', () => SzamlaCore.candidate(email, parts.files.map(p=>p.filename || '')));
+  const names = parts.files.map(p=>p.filename || '');
+  const unreadable = !email.text.trim() && parts.bodyErrors.length > 0;
+  let isCandidate = step_('CANDIDATE', () => SzamlaCore.candidate(email, names));
+  // A Gmail snippet is only a discovery hint. Do not pass it to the bill parser.
+  if (!isCandidate && unreadable && typeof msg.snippet==='string' && msg.snippet) {
+    isCandidate = step_('CANDIDATE', () => SzamlaCore.candidate({...email,text:msg.snippet.slice(0,500)},names));
+  }
   if (!isCandidate) {
-    if (!email.text.trim() && parts.bodyErrors.length) throw {stage:'MIME_BODY',reason:parts.bodyErrors[0]};
+    if (unreadable) throw parts.bodyErrors[0];
     return false;
   }
   let selected = {};
@@ -241,7 +265,7 @@ function importOne_(id, s, rows, ocr) {
     }
   }
   const note = [selected.notice,
-    !email.text.trim() && parts.bodyErrors.length ? 'A levéltörzs nem volt olvasható (' + parts.bodyErrors[0] + '); ellenőrizd az eredetit.' : '',
+    unreadable ? 'A levéltörzs nem volt olvasható (' + parts.bodyErrors[0].reason + '); ellenőrizd az eredetit.' : '',
     parts.files.length > 1 ? 'Több PDF: ellenőrizd külön az eredeti bizonylatokat.' : '',
     parts.unknownDocs ? 'Van nem feldolgozott csatolmány.' : '',
     !parts.files.length && /(?:számla (?:megtekintése|letöltése)|view (?:your )?invoice|download (?:your )?invoice|számlaértesítő|fizessen online)/iu.test(email.subject + ' ' + email.text) ? 'Számlalink lehet a levélben; a rendszer nem nyit meg linket.' : '',
@@ -345,7 +369,7 @@ function processSzamlaor_(options) {
       MailApp.sendEmail({to:s.email,subject:'Számlaőr – határidők és ellenőrzések',body:report.body});
       s.prop.setProperty('SZO_LAST_NOTICE',now);
     }
-    const result={decoder:'mime-v2',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
+    const result={decoder:'mime-v3',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
       pendingReviewOrDue:report.count,sheet:s.book.getUrl()};
     console.log(JSON.stringify(result));
     return result;
