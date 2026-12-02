@@ -9,7 +9,7 @@ const HEADER=['Gmail ID','Rögzítve','Feladó','Tárgy','Típus','Számlaszám'
 const str='Fizetési határidő: 2026. 12. 03.\nFizetendő: 11 145 Ft\nSzámlaszám: TSZ-1234';
 const part=(s,mimeType='text/plain')=>({mimeType,body:{data:Buffer.from(s).toString('base64url'),size:Buffer.byteLength(s)}});
 const msg=(id,payload=part(str),labelIds=[],subject='Számla')=>({id,threadId:'thread-'+id,labelIds,payload:{...payload,headers:[{name:'Subject',value:subject},{name:'From',value:'Teszt <billing@example.test>'}]}});
-function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false}={}) {
+function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false, failBlob=false, bodyAttachment=null}={}) {
   const values=[HEADER], mail=[], deleted=[], calls=[];
   const props=new Map([['SZO_SHEET','sheet'],['SZO_OWNER','owner@example.test'],['SZO_OCR',String(ocr)]]);
   const prop={getProperty:k=>props.get(k),setProperty:(k,v)=>props.set(k,v),getProperties:()=>Object.fromEntries(props),deleteProperty:k=>props.delete(k)};
@@ -19,7 +19,7 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, fail
   const context=vm.createContext({
     console:{log(){}}, Gmail:{Users:{getProfile:()=>({emailAddress:'owner@example.test'}),
       Labels:{list:()=>({labels:[{name:'Szamlaor-Pilot',id:'L'}]})},
-      Messages:{list:(who,opt)=>{calls.push(opt);if(failList)throw Error('offline');return {messages:data.map(d=>({id:d.id}))}},
+      Messages:{Attachments:{get:()=>{if(!bodyAttachment) throw Error('404 attachment unavailable'); return bodyAttachment;}},list:(who,opt)=>{calls.push(opt);if(failList)throw Error('offline');return {messages:data.map(d=>({id:d.id}))}},
         get:(_who,id)=>{if(failGet)throw Error('403 Permission denied: leak@example.invalid'); return data.find(d=>d.id===id);}}}},
     Drive:{Files:{create:(metadata,blob)=>{assert.equal(blob.type,'application/pdf');return {id:'temporary'};},remove:id=>deleted.push(id)}},
     Docs:{Documents:{get:()=>({body:{content:[{paragraph:{elements:[{textRun:{content:str}}]}}]}})}},
@@ -28,7 +28,7 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, fail
     LockService:{getUserLock:()=>({tryLock:()=>true,releaseLock(){}})},
     MailApp:{sendEmail:args=>mail.push(args)},
     Utilities:{formatDate:()=> '2026-12-02',base64DecodeWebSafe:s=>[...Buffer.from(s,'base64url')],
-      newBlob:(b,type)=>({type,getDataAsString:()=>Buffer.from(b).toString('utf8')}),
+      newBlob:(b,type)=>{if(failBlob) throw Error('Service bridge error'); return {type,getDataAsString:()=>Buffer.from(b).toString('utf8')};},
       DigestAlgorithm:{SHA_256:'SHA_256'},
       computeDigest:(_a,b)=>[...crypto.createHash('sha256').update(Buffer.from(b)).digest()]},
   });
@@ -118,4 +118,36 @@ test('a failed PDF fetch creates review instead of suppressing the entire messag
   assert.equal(r.added,1); assert.equal(r.failed,0);
   assert.equal(m.values[1][9],'ELLENŐRIZENDŐ');
   assert.match(m.values[1][10],/PDF-csatolmány nem volt olvasható/);
+});
+
+test('Hungarian UTF-8 invoice is read even when the Apps Script Blob bridge fails',()=>{
+  const text='Árvíztűrő tükörfúrógép.\n'+str;
+  const m=setup({data:[msg('id1',part(text),[],'Új számla')],failBlob:true});
+  const v=m.run('previewSzamlaor');
+  assert.equal(v.decoder,'mime-v2'); assert.equal(v.failed,0); assert.equal(v.added,1);
+  assert.equal(m.values[1][8],'2026-12-03');
+});
+test('text body stored as a Gmail attachment is fetched and decoded',()=>{
+  const mime={mimeType:'text/html',body:{attachmentId:'text-part',size:128}};
+  const m=setup({data:[msg('id1',mime,[],'Értesítés')],bodyAttachment:{data:Buffer.from('<p>'+str+'</p>').toString('base64')}});
+  assert.equal(m.run('previewSzamlaor').added,1);
+  assert.equal(m.values[1][6],11145);
+});
+test('broken optional plain-text part does not hide a valid HTML alternative',()=>{
+  const mixed={mimeType:'multipart/alternative',parts:[
+    {mimeType:'text/plain',body:{data:'not$base64',size:12},headers:[null,{name:'Content-Type',value:null}]},
+    part('<p>'+str+'</p>','text/html'),
+  ]};
+  const m=setup({data:[msg('id1',mixed)],failBlob:true});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.failed,0); assert.equal(r.added,1); assert.equal(m.values[1][9],'NYITOTT');
+});
+test('unreadable only body is routed safely, and no mail text is logged in the result',()=>{
+  const broken={mimeType:'text/plain',body:{data:'secret@example.invalid',size:22}};
+  const m=setup({data:[msg('id1',broken),msg('id2',broken,[],'Értesítés')]});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.added,1); assert.equal(r.failed,1);
+  assert.equal(m.values[1][9],'ELLENŐRIZENDŐ');
+  assert.equal(r.errors['MIME_BODY:DECODE'],1);
+  assert.doesNotMatch(JSON.stringify(r),/secret@example/);
 });

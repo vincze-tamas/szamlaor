@@ -102,22 +102,68 @@ function htmlPlain_(html) {
       return p > 0 && p <= 0x10ffff ? String.fromCodePoint(p) : m;
     });
 }
-function emailParts_(p, dst) {
+/** Base64url and UTF-8 mail decoding without Apps Script's Blob byte-array bridge. */
+function bodyBytes_(data) {
+  const clean = String(data || '').replace(/[\r\n\t ]+/g,'');
+  if (clean.length > 360000) throw Error('Body too large');
+  if (!/^[A-Za-z0-9+/_-]*={0,2}$/.test(clean)) throw Error('Invalid base64');
+  const body = clean.replace(/=+$/,'').replace(/-/g,'+').replace(/_/g,'/');
+  if (body.length % 4 === 1 || (clean.includes('=') && clean.length % 4 !== 0)) throw Error('Invalid base64 padding');
+  const alpha='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const bytes=[];
+  let acc=0,bits=0;
+  for (let i=0;i<body.length;i++) {
+    acc=(acc << 6) | alpha.indexOf(body[i]); bits+=6;
+    if (bits>=8) { bits-=8; bytes.push((acc>>>bits)&255); }
+    acc&=(1<<bits)-1;
+  }
+  if (acc!==0) throw Error('Invalid base64 tail');
+  return bytes;
+}
+function bodyText_(data, charset) {
+  const bytes=bodyBytes_(data);
+  const c=String(charset || 'utf-8').toLowerCase();
+  if (/^(?:iso-8859-[12]|windows-12(?:50|52))$/.test(c)) {
+    const signed=bytes.map(b=>b>127 ? b-256 : b);
+    return Utilities.newBlob(signed).getDataAsString(c);
+  }
+  const escaped=bytes.map(b=>'%'+b.toString(16).padStart(2,'0')).join('');
+  return decodeURIComponent(escaped).replace(/^\uFEFF/,'');
+}
+function pickHeaders_(headers, wanted) {
+  const out=Object.create(null);
+  if (!Array.isArray(headers)) return out;
+  for (const h of headers) {
+    if (!h || typeof h.name!=='string' || typeof h.value!=='string') continue;
+    const k=h.name.toLowerCase();
+    if (wanted.includes(k) && out[k]===undefined) out[k]=h.value;
+  }
+  return out;
+}
+function emailParts_(p, dst, messageId, depth=0) {
   if (!p) return;
+  if (depth>24) { dst.bodyErrors.push('NESTING_LIMIT'); return; }
   if (p.mimeType === 'message/rfc822') { dst.unknownDocs = true; return; }
   const mime = String(p.mimeType || '').toLowerCase();
   const pdfName = /\.pdf$/i.test(p.filename || '');
   if (pdfName || mime==='application/pdf') dst.files.push(p);
   else if (p.filename && !/^image\//.test(mime)) dst.unknownDocs = true;
-  else if (!p.filename && (mime==='text/plain' || mime==='text/html') && p.body && p.body.data) {
-    const ctype = (p.headers || []).find(h=>h.name.toLowerCase()==='content-type');
-    const charset = ctype?.value.match(/charset\s*=\s*["']?([\w-]+)/i)?.[1] || 'UTF-8';
-    let body;
-    try { body = Utilities.newBlob(b64_(p.body.data)).getDataAsString(charset); }
-    catch (_) { body = Utilities.newBlob(b64_(p.body.data)).getDataAsString('UTF-8'); }
-    dst[mime==='text/plain' ? 'plain' : 'html'].push(body);
+  else if (!p.filename && (mime==='text/plain' || mime==='text/html') && p.body && (p.body.data || p.body.attachmentId)) {
+    try {
+      if (p.body.size>262144) throw {stage:'MIME_BODY',reason:'BODY_LIMIT'};
+      const original=p.body.attachmentId
+        ? step_('BODY_ATTACHMENT', () => Gmail.Users.Messages.Attachments.get('me',messageId,p.body.attachmentId))
+        : p.body;
+      const raw=original?.data;
+      if (typeof raw!=='string' || !raw) throw {stage:'MIME_BODY',reason:'NO_BODY_DATA'};
+      const contentType=pickHeaders_(p.headers,['content-type'])['content-type'] || '';
+      const charset=contentType.match(/charset\s*=\s*["']?([\w-]+)/i)?.[1];
+      dst[mime==='text/plain' ? 'plain' : 'html'].push(bodyText_(raw,charset));
+    } catch (e) {
+      dst.bodyErrors.push(e.stage ? e.stage+':'+e.reason : (e.name==='URIError' ? 'UTF8' : errorCode_(e)));
+    }
   }
-  (p.parts || []).forEach(c=>emailParts_(c,dst));
+  if (Array.isArray(p.parts)) p.parts.forEach(c=>emailParts_(c,dst,messageId,depth+1));
 }
 function digestHex_(bytes) {
   return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes).map(b=>
@@ -175,14 +221,17 @@ function importOne_(id, s, rows, ocr) {
   if ((msg.labelIds || []).some(x=>['SPAM','TRASH','DRAFT','SENT'].includes(x))) return false;
   const {email,parts} = step_('MESSAGE_DECODE', () => {
     if (!msg.payload) throw Error('Missing payload');
-    const h = Object.fromEntries((msg.payload.headers || []).map(x=>[x.name.toLowerCase(),x.value]));
-    const parts = {plain:[],html:[],files:[],unknownDocs:false};
-    emailParts_(msg.payload,parts);
+    const h = pickHeaders_(msg.payload.headers,['subject','from']);
+    const parts = {plain:[],html:[],files:[],unknownDocs:false,bodyErrors:[]};
+    emailParts_(msg.payload,parts,id);
     const text = parts.plain.join('\n') || htmlPlain_(parts.html.join('\n'));
     return {email:{subject:h.subject,from:h.from,text},parts};
   });
   const isCandidate = step_('CANDIDATE', () => SzamlaCore.candidate(email, parts.files.map(p=>p.filename || '')));
-  if (!isCandidate) return false;
+  if (!isCandidate) {
+    if (!email.text.trim() && parts.bodyErrors.length) throw {stage:'MIME_BODY',reason:parts.bodyErrors[0]};
+    return false;
+  }
   let selected = {};
   if (parts.files.length === 1) {
     try { selected = step_('PDF_ATTACHMENT', () => readPdf_(id,parts.files[0],ocr)); }
@@ -192,6 +241,7 @@ function importOne_(id, s, rows, ocr) {
     }
   }
   const note = [selected.notice,
+    !email.text.trim() && parts.bodyErrors.length ? 'A levéltörzs nem volt olvasható (' + parts.bodyErrors[0] + '); ellenőrizd az eredetit.' : '',
     parts.files.length > 1 ? 'Több PDF: ellenőrizd külön az eredeti bizonylatokat.' : '',
     parts.unknownDocs ? 'Van nem feldolgozott csatolmány.' : '',
     !parts.files.length && /(?:számla (?:megtekintése|letöltése)|view (?:your )?invoice|download (?:your )?invoice|számlaértesítő|fizessen online)/iu.test(email.subject + ' ' + email.text) ? 'Számlalink lehet a levélben; a rendszer nem nyit meg linket.' : '',
@@ -295,7 +345,7 @@ function processSzamlaor_(options) {
       MailApp.sendEmail({to:s.email,subject:'Számlaőr – határidők és ellenőrzések',body:report.body});
       s.prop.setProperty('SZO_LAST_NOTICE',now);
     }
-    const result={added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
+    const result={decoder:'mime-v2',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
       pendingReviewOrDue:report.count,sheet:s.book.getUrl()};
     console.log(JSON.stringify(result));
     return result;
