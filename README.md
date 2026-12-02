@@ -1,0 +1,30 @@
+# Számlaőr
+Gmail-alapú, saját fiókban futó fizetésihatáridő-figyelő közüzemi számlákhoz és előfizetésekhez. Önálló prototípus; a tesztpéldák mesterséges adatokkal készültek.
+
+## Mi működik a pilotban?
+- Az elmúlt 14 napban érkezett Gmail-levelek között automatikusan keres magyar és angol számlajelzésekre a tárgyban, csatolmány nevében és levélszövegben. A találatokat tovább szűri: például a fizetési visszaigazolás és a kibocsátó regisztrációjának törlése nem új számla. Nem kell címkézni és Gmail-szűrőt létrehozni. Nem jelöl olvasottnak, nem archivál és nem töröl levelet.
+- A felismert összeget, pénznemet, határidőt, azonosítót, típust és az eredeti levél linkjét egy saját Google Táblázatba írja. Az eredeti PDF a levélben marad, nincs külön, állandó másolat.
+- Alapból az egy darab, legfeljebb 2 MiB-os PDF szövegét Google Drive dokumentumkonverzióval próbálja kiolvasni. Ez átmeneti Google Dokumentumot hoz létre, amelyet az olvasás után töröl. Ehhez nem kell külső AI-kulcs. Jelszóvédett, többfájlos, linkes vagy nem olvasható esetben emberi ellenőrzés szükséges. A script nem nyit meg e-mailben kapott linket.
+- Nem hoz létre második automatikus fizetési felszólítást, ha a PDF lenyomata vagy a feladó és a számlaszám ismétlődést jelez. A másolat ellenőrizendőként jelenik meg. A díjbekérő külön típus, nem könyvelt számla. A csoportos beszedésre, automatikus terhelésre, fizetésre és jóváírásra utaló levelek szintén kézi ellenőrzésre kerülnek.
+- A napi összesítő a tulajdonosnak szól: lejárt, aznap esedékes, három napon belül esedékes és ellenőrizendő tételek. Nincs bankkapcsolat és nincs automatikus fizetett státusz. A `FIZETVE` és a `NEM_FIZETENDŐ` státuszt a felhasználó állítja be.
+
+## Telepítés a saját Google-fiókodban
+1. Válassz egy Google-fiókot. Közüzemi próbához a személyes fiók a jobb, ha arra érkeznek a közüzemi számláid. Nem kell kiválogatnod vagy megjelölnöd a leveleket.
+2. Hozz létre egy önálló Google Apps Script projektet a [script.google.com](https://script.google.com/) oldalon. Hozz létre két szkriptfájlt `Core` és `Main` néven, és másold be a megfelelő `src/` fájlok tartalmát. A projektbeállításokban jelenítsd meg az `appsscript.json` manifestet, majd másold be a repóból. Ha saját Google Cloud projektet használsz, engedélyezd benne a Gmail, Drive és Docs API-t is.
+3. Futtasd a `setupSzamlaor` függvényt és nézd át a kért engedélyeket. A futási naplóban megkapod a létrehozott táblázat linkjét. Ellenőrizd, hogy valóban a választott Gmail-fiók van megnyitva.
+4. A PDF-elemzés alapból be van kapcsolva. Ha nem akarod, hogy a saját Drive-odon ideiglenes OCR-dokumentumok keletkezzenek, az első import előtt futtasd a `disablePdfOcr` függvényt. Az `enablePdfOcr` visszakapcsolja. A korábban importált sorokat a program nem olvassa újra automatikusan, nehogy felülírja a kézi állapotot.
+5. Futtasd a `previewSzamlaor` műveletet. Ez a saját teszttáblába ír, de nem küld e-mailt. Az összeget és a határidőt vesd össze pár ismert, friss számláddal. Az első 14 napban talált régi tételek egy része már rendezett lehet: a napi jelzés bekapcsolása előtt ezt nézd át. A második futás nem duplázhatja ugyanazt a levelet.
+6. Ha rendben a minta, futtasd az `enableSzamlaor` műveletet. Ez naponta egyszer, budapesti idő szerint a 8 órai sávban futtatja a figyelőt. A `dailySzamlaor` kézi futtatása is küldhet összesítőt, ezért csak próbajelzéshez használd. A `disableSzamlaor` leállítja a napi futást. A második fiókhoz külön projektet hozz létre ugyanebből a forrásból.
+
+## Adat és határok
+A Google hozzájárulásban kért Gmail-jog olvasási, fiókszintű; a script számlajelzésekre és a legutóbbi 14 napra szűkít. A táblázat szintén fiókjogot kér, a kód csak a saját maga létrehozta táblát használja. Az OCR az alkalmazással használt Drive-fájlokra korlátozott jogot használ. Értesítést csak a futtató Gmail-fiók saját címére küld. Nem kér banki, jelszó- vagy külső AI-kulcsot. A szolgáltató neve és egy PDF egyezése nem fizetési bizonyíték. Fizetés előtt a számlát a megszokott szolgáltatói felületen ellenőrizd.
+
+A felismerés magyar és angol címkékből, néhány dátum- és összegformátumból dolgozik. Ha nincs biztos találat, nem találja ki. A keresőmintákon kívüli, régebbi és nem Gmailen érkező számlákat nem biztos, hogy észreveszi. A rendezett állapotot nem következteti ki e-mailből. A nyitott sorok a keresési ablak lejárta után is emlékeztethetők. Ha sok tétel gyűlik össze vagy egy import hibázik, az összesítő figyelmeztet; a következő futás a már beírt leveleket átugorja. Előfizetés tervezett következő díjfizetése nem ugyanaz, mint egy ténylegesen beérkezett számla, ezért a pilot nem talál ki ismétlődő határidőt.
+
+## Tesztek
+`node --test` (Node.js 20+). A parser és a Gmail → táblázat → értesítés útvonal tesztjei szintetikus példákkal, helyettesített Google-szolgáltatásokkal futnak. A valódi Apps Script engedélyezését, az OCR minőségét és a tényleges e-mail-kézbesítést a felhasználói pilotban kell ellenőrizni.
+
+## Termékirány
+A fizetések állapota és a határidők egy helyen: nem újabb levelező és kezdetben nem fizetési szolgáltató. Először a saját, valódi számláiddal mérd: hány releváns levél maradt ki, hány határidőt talált el, mennyi kézi ellenőrzés kellett, volt-e dupla jelzés. A következő közös tesztkörben szolgáltatónként több eltérő sablon is kell.
+
+Több levelezőhöz a `Core.js` szabályai a Gmailtől függetlenek. A pilotban a `Main.js` a Gmail és a Google Táblázat adaptere. A következő lépés egy egyedi befogadó cím kontrollált e-mail-továbbítással, majd igény alapján külön Gmail és Microsoft Graph csatlakozó. A továbbított levél eredeti szolgáltatói feladóját nem szabad automatikusan hitelesnek tekinteni. Központi tárhely nélkül kezdd a saját fiókos pilottal; csak akkor tervezz SaaS-adatkezelést, ha a pilot igazolja az igényt. Gmail OAuth esetén időben számolj a [korlátozott hozzáférés ellenőrzésével](https://developers.google.com/workspace/gmail/api/auth/scopes). Banki rendezés, ahol van rá igény, először külön, csak olvasó párosítás legyen, ne automatikus utalás.
