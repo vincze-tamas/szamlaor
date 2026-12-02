@@ -137,7 +137,7 @@ test('Hungarian UTF-8 invoice is read even when the Apps Script Blob bridge fail
   const text='Árvíztűrő tükörfúrógép.\n'+str;
   const m=setup({data:[msg('id1',part(text),[],'Új számla')],failBlob:true});
   const v=m.run('previewSzamlaor');
-  assert.equal(v.decoder,'pdf-v2'); assert.equal(v.failed,0); assert.equal(v.added,1);
+  assert.equal(v.decoder,'pdf-v3'); assert.equal(v.failed,0); assert.equal(v.added,1);
   assert.equal(m.values[1][8],'2026-12-03');
 });
 test('text body stored as a Gmail attachment is fetched and decoded',()=>{
@@ -272,4 +272,14 @@ test('Google Docs OCR table preserves a label and its value in nearby cells',()=
   const m=setup({data:[msg('table',part('%PDF-table','application/pdf'))],pdfDoc});
   const r=m.run('previewPdfIngestion');
   assert.equal(r.pdfWithId,1); assert.equal(r.pdfWithAmount,1); assert.equal(r.documentKinds.invoice,1);
+});
+test('unknown PDF totals never inflate recognized invoice counters',()=>{
+  const m=setup({data:[msg('missing',part('%PDF-missing','application/pdf')),msg('other',part('%PDF-other','application/pdf'))],
+    pdfText:['Invoice\nInvoice number EXAMPLE-360\nFizetendő összeg:\nMegjegyzés.', 'Aside\nBruttó összeg: 900 Ft']});
+  const r=m.run('previewPdfIngestion');
+  assert.equal(r.invoiceWithPdfId,1);
+  assert.equal(r.invoiceWithPdfAmount,0);
+  assert.equal(r.pdfWithAmount,0);
+  assert.equal(r.amountLayouts.LABEL_WITHOUT_VALUE,1);
+  assert.equal(r.pdfFindings.PDF_AMOUNT_MISSING,1);
 });

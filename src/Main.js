@@ -36,7 +36,7 @@ function previewSzamlaor() {
 /** Private validation of the PDF importer, without Sheet writes or reminders. */
 function previewPdfIngestion() {
   const started=Date.now();
-  const out={decoder:'pdf-v2',scanned:0,skipped:0,failed:0,review:0,withAmount:0,withId:0,pdfWithAmount:0,pdfWithId:0,documentKinds:{},pdfFindings:{},errors:{},partial:false};
+  const out={decoder:'pdf-v3',scanned:0,skipped:0,failed:0,review:0,withAmount:0,withId:0,pdfWithAmount:0,pdfWithId:0,invoiceWithPdfAmount:0,invoiceWithPdfId:0,documentKinds:{},pdfFindings:{},amountLayouts:{},errors:{},partial:false};
   const page=Gmail.Users.Messages.list('me',{q:'newer_than:45d has:attachment filename:pdf -in:trash -in:spam -in:sent -in:drafts '+SO.candidateQuery,
     maxResults:12,includeSpamTrash:false});
   for (const stub of page.messages || []) {
@@ -50,6 +50,9 @@ function previewPdfIngestion() {
       if(row.invoice.status==='ELLENŐRIZENDŐ')out.review++;
       if(row.pdfAmount)out.pdfWithAmount++;
       if(row.pdfId)out.pdfWithId++;
+      if(kind==='invoice' && row.pdfAmount)out.invoiceWithPdfAmount++;
+      if(kind==='invoice' && row.pdfId)out.invoiceWithPdfId++;
+      if(row.amountLayout)out.amountLayouts[row.amountLayout]=(out.amountLayouts[row.amountLayout]||0)+1;
       for(const reason of row.pdfFindings || []) out.pdfFindings[reason]=(out.pdfFindings[reason]||0)+1;
       if(row.invoice.amount!=='' && row.invoice.currency)out.withAmount++;
       if(row.invoice.invoiceNo)out.withId++;
@@ -335,8 +338,9 @@ function processMail_(id, ocr) {
   if (bills.length>1) findings.add('MULTIPLE_BILLS');
   if (parts.files.length>5) findings.add('PDF_COUNT_LIMIT');
   return {outcome: 'candidate', invoice:p, hash:selected.hash || '', threadId:msg.threadId, documentKind:kind || '',
-    pdfAmount:selected.document?.amount!==null && selected.document?.amount!==undefined,
-    pdfId:!!selected.document?.documentNo,pdfFindings:[...findings],
+    pdfAmount:['invoice','proforma','credit'].includes(kind) && selected.document?.amount!==null && selected.document?.amount!==undefined,
+    pdfId:['invoice','proforma','credit'].includes(kind) && !!selected.document?.documentNo,pdfFindings:[...findings],
+    amountLayout:kind==='invoice' && selected.document.amount===null && selected.text ? SzamlaPdf.amountLayout(selected.text) : '',
     documentCount:bills.length, documentIssueDate:selected.document?.issueDate || ''};
 }
 function importOne_(id, s, rows, ocr) {
@@ -442,7 +446,7 @@ function processSzamlaor_(options) {
       MailApp.sendEmail({to:s.email,subject:'Számlaőr – határidők és ellenőrzések',body:report.body});
       s.prop.setProperty('SZO_LAST_NOTICE',now);
     }
-    const result={decoder:'pdf-v2',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
+    const result={decoder:'pdf-v3',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
       pendingReviewOrDue:report.count,sheet:s.book.getUrl()};
     console.log(JSON.stringify(result));
     return result;

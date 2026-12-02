@@ -72,3 +72,19 @@ test('OCR split-line labels recover document ID without treating a date as an ID
   const x=pdf.extract('Invoice\nInvoice number:\n2026-03-19\nAmount Due:\n21.50 EUR','mock.pdf',core);
   assert.equal(x.documentNo,'');
 });
+test('OCR payable label inside a row and currency on its own line',()=>{
+  const text='Invoice\nInvoice number SAMPLE-6601\nAccount reference: EXAMPLE       Fizetendo osszeg:\n8\n520\nFt';
+  const d=pdf.extract(text,'sample.pdf',core);
+  assert.equal(d.amount,8520);assert.equal(d.currency,'HUF');
+});
+test('OCR fallback never uses an identifier with inferred currency as an amount',()=>{
+  const t='Invoice\nInvoice number SAMPLE-6602\nOther field: ZJ     Fizetendő összeg: 45600056 ügyfélazonosító\nNettó számlaérték 9 200 Ft';
+  const d=pdf.extract(t,'sample.pdf',core);
+  assert.equal(d.amount,null);
+});
+test('bounded layout diagnostics include no raw document data',()=>{
+  const t='Invoice\nInvoice number REF-7711\nFizetendő összeg:\nAccount number:\n1234556\nHUF';
+  assert.equal(pdf.amountLayout(t),'CURRENCY_IN_NEARBY_LINES');
+  assert.equal(pdf.extract(t,'safe.pdf',core).amount,null);
+  assert.equal(pdf.amountLayout('Invoice\nID 123467'), 'NO_TOTAL_LABEL');
+});

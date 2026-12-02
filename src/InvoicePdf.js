@@ -63,6 +63,63 @@ const SzamlaPdf = (() => {
 
   const strongPayable=/^(?:fizetendő(?:\s+(?:végösszeg|összeg|összesen))?(?:\s*\(egyenleg\))?|amount due|amount to pay|total due|zahlbetrag)(?:\s*\((?:EUR|USD|HUF|GBP|CHF)\))?(?=\s*[:–]|\s+(?:[-−+€$£\d]|(?:EUR|USD|HUF|GBP|CHF|Ft)\s)|$)/iu;
   const gross=/^(?:bruttó (?:összeg|végösszeg|összesen)|invoice amount|invoice total|total incl\.?\s*VAT|amount paid|adjustment total|credited amount|rechnungsbetrag)(?:\s*\((?:EUR|USD|HUF|GBP|CHF)\))?(?=\s*[:–]|\s+(?:[-−+€$£\d]|(?:EUR|USD|HUF|GBP|CHF|Ft)\s)|$)/iu;
+  const payableOCR = 'fizetendo(?:\\s+(?:osszeg|vegosszeg|osszesen))?(?:\\s*\\(egyenleg\\))?|amount due|amount to pay|total due|zahlbetrag';
+  const grossOCR = 'brutto (?:osszeg|vegosszeg|osszesen)|invoice amount|invoice total|total incl\\.?\\s*vat|rechnungsbetrag';
+  // Deaccenting preserves character offsets in the normalized lines used for the match.
+  function ascii(s) { return s.toLowerCase().normalize('NFD').replace(/\p{M}/gu,''); }
+  function fieldWindow(lines, i, pattern) {
+    const original=lines[i];
+    const label=ascii(original).match(new RegExp('(?:^|[ \\t;|])('+pattern+')(?:\\s*\\((?:eur|huf|usd|gbp|chf)\\))?\\s*:', 'u'));
+    const anchored=label || ascii(original).match(new RegExp('^('+pattern+')(?:\\s*\\((?:eur|huf|usd|gbp|chf)\\))?\\s*$', 'u'));
+    if(!anchored) return null;
+    const tail=original.slice(anchored.index+anchored[0].length).trim();
+    if (tail && !/^(?:[-−+€$£\d]|(?:EUR|HUF|USD|GBP|CHF|Ft)\b)/iu.test(tail)) return {raw:'',blocked:true};
+    const pieces=tail ? [tail] : [];
+    const amountOnly=new RegExp('^(?:'+N+'|'+C+')$','iu');
+    for(let k=i+1;k<Math.min(lines.length,i+4);k++) {
+      if(pieces.length && !pieces.every(x=>amountOnly.test(x))) break;
+      const next=lines[k];
+      const isMoneyLine=new RegExp('^(?:(?:'+C+')\\s*)?'+N+'(?:\\s*(?:'+C+'))?$','iu').test(next);
+      if(!amountOnly.test(next) && !isMoneyLine) break;
+      pieces.push(next);
+      // Once a currency follows at least one numeral, stop before a different row.
+      if(/\d/.test(pieces.join(' ')) && new RegExp('(?:'+C+')$','iu').test(next)) break;
+    }
+    return {raw:pieces.join(' '),currency:anchored[0].match(/\((eur|huf|usd|gbp|chf)\)/i)?.[1]?.toUpperCase()};
+  }
+  function ocrFallback(lines, pattern, currency) {
+    const out=[];
+    const head=new RegExp('^(?:(?:'+C+')\\s*)?'+N+'(?:\\s*(?:'+C+'))?(?![\\d.,/-])','iu');
+    for(let i=0;i<lines.length;i++){
+      const window=fieldWindow(lines,i,pattern);
+      if(!window?.raw)continue;
+      const m=window.raw.match(head);
+      if(!m)continue;
+      const tail=window.raw.slice(m[0].length);
+      // No inherited currency for a number in prose, a second numeric column, or an adjacent identifier.
+      const fixed=window.currency||currency;
+      const strict=new RegExp('^'+N+'$','u');
+      const amounts=money(m[0],fixed,!!fixed && !tail.trim() && strict.test(m[0].trim()));
+      if(amounts.length===1 && !/^\s*\d/u.test(tail))out.push(amounts[0]);
+    }
+    return out;
+  }
+  function amountLayout(text) {
+    const lines=clean(text).slice(0,120000).split('\n').map(l=>l.trim()).filter(Boolean);
+    let knownLabel=false, inlineCurrency=false, nearbyCurrency=false, nearbyNumbers=false;
+    const qualified=new RegExp(payableOCR+'|'+grossOCR,'iu');
+    const currency=new RegExp('(?:^|[\\s\\d€$£])(?:'+C+')(?![\\p{L}])','iu');
+    for(let i=0;i<lines.length;i++){
+      if(!qualified.test(ascii(lines[i])))continue;
+      knownLabel=true;
+      const same=lines[i], next=lines.slice(i+1,i+4).join(' ');
+      inlineCurrency ||= currency.test(same);
+      nearbyCurrency ||= currency.test(next);
+      nearbyNumbers ||= /\d/.test(next);
+    }
+    return !knownLabel ? 'NO_TOTAL_LABEL' : inlineCurrency ? 'LABEL_WITH_CURRENCY' :
+      nearbyCurrency ? 'CURRENCY_IN_NEARBY_LINES' : nearbyNumbers ? 'NEARBY_NUMBER_NO_CURRENCY' : 'LABEL_WITHOUT_VALUE';
+  }
   function amounts(lines, currency) {
     const payable=[], total=[], summary=[];
     for (let i=0;i<lines.length;i++) {
@@ -82,7 +139,8 @@ const SzamlaPdf = (() => {
       if(found.length)group.push(found[group===summary ? found.length-1 : 0]);
     }
     const distinct=a=>[...new Map(a.map(x=>[x.currency+':'+x.amount,x])).values()];
-    return {payable:distinct(payable), total:distinct(total.length?total:summary)};
+    return {payable:distinct(payable.length?payable:ocrFallback(lines,payableOCR,currency)),
+      total:distinct(total.length?total:summary.length?summary:ocrFallback(lines,grossOCR,currency))};
   }
   function extract(text, filename, core) {
     const lines=clean(text).slice(0,120000).split('\n').map(l=>l.trim()).filter(Boolean);
@@ -105,7 +163,10 @@ const SzamlaPdf = (() => {
       .map(x=>x?dateValue(x[1],core):'').find(Boolean)||'';
     const due=core.deadlineCandidates(header.join('\n'));
     const codes=[...new Set(full.match(isoCodes)||[])];
-    const hint=codes.length===1 ? codes[0] : '';
+    const currencyHints=[...new Set([...codes,
+      ...(/\d\s*Ft(?![\p{L}])/iu.test(full)?['HUF']:[]),
+      ...(/€/.test(full)?['EUR']:[]), ...(/\$/.test(full)?['USD']:[]), ...(/£/.test(full)?['GBP']:[])])];
+    const hint=currencyHints.length===1 ? currencyHints[0] : '';
     const found=amounts(lines,hint);
     const preferred=found.payable.length ? found.payable : found.total;
     const value=preferred.length===1 ? preferred[0] : null;
@@ -116,6 +177,6 @@ const SzamlaPdf = (() => {
       currency:value?.currency ?? '',conflict:competing||due.length>1,autoCollect,
       amountSource:!value?'':found.payable.length?'payable':'gross'};
   }
-  return {extract};
+  return {extract,amountLayout};
 })();
 if (typeof module !== 'undefined') module.exports = SzamlaPdf;
