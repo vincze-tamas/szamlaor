@@ -1,6 +1,11 @@
 # Számlaőr
 Gmail-alapú, saját fiókban futó fizetésihatáridő-figyelő közüzemi számlákhoz és előfizetésekhez. Önálló prototípus; a tesztpéldák mesterséges adatokkal készültek.
 
+## PDF-feldolgozás (0.3)
+A PDF tartalma dönti el, hogy számla, díjbekérő, nyugta, jóváírás vagy más dokumentum. A fájlnév nem elegendő. A modul a számlaazonosítót, az összeget és a pénznemet külön mezőként olvassa ki; ismeri többek között a magyar többoszlopos összesítőt, a HUF ezres tagolását, az EUR/USD számlákat, és az eltérő dokumentumcímkéket. Az ellentmondó PDF- és levéladatot nem oldja fel találgatással. A fizetési nyugta és az átállási értesítő nem új számlajelölt. Ha egy levélben több valódi számla van, a pilot kézi bontást kér, nem vonja össze őket. A jóváírás külön dokumentumtípus, nem új fizetendő számla.
+
+A `previewPdfIngestion` legfeljebb 12 friss PDF-es Gmail-találatot vizsgál. **Nem ír a táblázatba, és nem küld e-mailt.** Típus- és sikerességi darabszámokat ad; nem ír naplóba számlaadatot. Az eredeti PDF a levélben marad, az OCR csak saját Drive-on létrejövő ideiglenes dokumentumot használ. A meglévő táblázat frissítésére, törlésére vagy napi ütemezés kapcsolására ez a próba nem szolgál.
+
 ## Mi működik a pilotban?
 - Az elmúlt 14 napban érkezett Gmail-levelek között automatikusan keres magyar és angol számlajelzésekre a tárgyban, csatolmány nevében és levélszövegben. A találatokat tovább szűri: például a fizetési visszaigazolás és a kibocsátó regisztrációjának törlése nem új számla. Nem kell címkézni és Gmail-szűrőt létrehozni. Nem jelöl olvasottnak, nem archivál és nem töröl levelet.
 - A felismert összeget, pénznemet, határidőt, azonosítót, típust és az eredeti levél linkjét egy saját Google Táblázatba írja. Az eredeti PDF a levélben marad, nincs külön, állandó másolat.
@@ -10,7 +15,7 @@ Gmail-alapú, saját fiókban futó fizetésihatáridő-figyelő közüzemi szá
 
 ## Telepítés a saját Google-fiókodban
 1. Válassz egy Google-fiókot. Közüzemi próbához a személyes fiók a jobb, ha arra érkeznek a közüzemi számláid. Nem kell kiválogatnod vagy megjelölnöd a leveleket.
-2. Hozz létre egy önálló Google Apps Script projektet a [script.google.com](https://script.google.com/) oldalon. Hozz létre két szkriptfájlt `Core` és `Main` néven, és másold be a megfelelő `src/` fájlok tartalmát. A projektbeállításokban jelenítsd meg az `appsscript.json` manifestet, majd másold be a repóból. Ha saját Google Cloud projektet használsz, engedélyezd benne a Gmail, Drive és Docs API-t is.
+2. Hozz létre egy önálló Google Apps Script projektet a [script.google.com](https://script.google.com/) oldalon. Hozz létre három szkriptfájlt `Core`, `InvoicePdf` és `Main` néven, és másold be a megfelelő `src/` fájlok tartalmát. A projektbeállításokban jelenítsd meg az `appsscript.json` manifestet, majd másold be a repóból. Ha saját Google Cloud projektet használsz, engedélyezd benne a Gmail, Drive és Docs API-t is. A manifest a nyers Gmail REST-válasz olvasásához UrlFetch-engedélyt kér; a kód ezt csak a fix Google Gmail API végpontra használja, letiltott átirányítással. A Gmail-hozzáférés továbbra is csak olvasási.
 3. Futtasd a `setupSzamlaor` függvényt és nézd át a kért engedélyeket. A futási naplóban megkapod a létrehozott táblázat linkjét. Ellenőrizd, hogy valóban a választott Gmail-fiók van megnyitva.
 4. A PDF-elemzés alapból be van kapcsolva. Ha nem akarod, hogy a saját Drive-odon ideiglenes OCR-dokumentumok keletkezzenek, az első import előtt futtasd a `disablePdfOcr` függvényt. Az `enablePdfOcr` visszakapcsolja. A korábban importált sorokat a program nem olvassa újra automatikusan, nehogy felülírja a kézi állapotot.
 5. Futtasd a `previewSzamlaor` műveletet. Ez a saját teszttáblába ír, de nem küld e-mailt. Az összeget és a határidőt vesd össze pár ismert, friss számláddal. Az első 14 napban talált régi tételek egy része már rendezett lehet: a napi jelzés bekapcsolása előtt ezt nézd át. A második futás nem duplázhatja ugyanazt a levelet.
@@ -25,7 +30,7 @@ A Google hozzájárulásban kért Gmail-jog olvasási, fiókszintű; a script sz
 A felismerés magyar és angol címkékből, néhány dátum- és összegformátumból dolgozik. Ha nincs biztos találat, nem találja ki. A keresőmintákon kívüli, régebbi és nem Gmailen érkező számlákat nem biztos, hogy észreveszi. A rendezett állapotot nem következteti ki e-mailből. A nyitott sorok a keresési ablak lejárta után is emlékeztethetők. Ha sok tétel gyűlik össze vagy egy import hibázik, az összesítő figyelmeztet; a következő futás a már beírt leveleket átugorja. Előfizetés tervezett következő díjfizetése nem ugyanaz, mint egy ténylegesen beérkezett számla, ezért a pilot nem talál ki ismétlődő határidőt.
 
 ## Tesztek
-`node --test` (Node.js 20+). A parser és a Gmail → táblázat → értesítés útvonal tesztjei szintetikus példákkal, helyettesített Google-szolgáltatásokkal futnak. A valódi Apps Script engedélyezését, az OCR minőségét és a tényleges e-mail-kézbesítést a felhasználói pilotban kell ellenőrizni.
+`node --test` (Node.js 20+). A PDF parser, a külön PDF-próba és a Gmail → táblázat → értesítés útvonal tesztjei szintetikus példákkal, helyettesített Google-szolgáltatásokkal futnak. A valódi Apps Script engedélyezését, az OCR minőségét és a tényleges e-mail-kézbesítést a felhasználói pilotban kell ellenőrizni.
 
 ## Termékirány
 A fizetések állapota és a határidők egy helyen: nem újabb levelező és kezdetben nem fizetési szolgáltató. Először a saját, valódi számláiddal mérd: hány releváns levél maradt ki, hány határidőt talált el, mennyi kézi ellenőrzés kellett, volt-e dupla jelzés. A következő közös tesztkörben szolgáltatónként több eltérő sablon is kell.

@@ -33,6 +33,31 @@ function setupSzamlaor() {
 function previewSzamlaor() {
   return processSzamlaor_({send:false});
 }
+/** Private validation of the PDF importer, without Sheet writes or reminders. */
+function previewPdfIngestion() {
+  const started=Date.now();
+  const out={decoder:'pdf-v1',scanned:0,skipped:0,failed:0,review:0,withAmount:0,withId:0,documentKinds:{},errors:{},partial:false};
+  const page=Gmail.Users.Messages.list('me',{q:'newer_than:45d has:attachment filename:pdf -in:trash -in:spam -in:sent -in:drafts '+SO.candidateQuery,
+    maxResults:12,includeSpamTrash:false});
+  for (const stub of page.messages || []) {
+    if (Date.now()-started>SO.maxAgeMs) { out.partial=true; break; }
+    out.scanned++;
+    try {
+      const row=processMail_(stub.id,true);
+      if (row.outcome!=='candidate') { out.skipped++; continue; }
+      const kind=row.documentKind || 'unknown';
+      out.documentKinds[kind]=(out.documentKinds[kind]||0)+1;
+      if(row.invoice.status==='ELLENŐRIZENDŐ')out.review++;
+      if(row.invoice.amount!=='' && row.invoice.currency)out.withAmount++;
+      if(row.invoice.invoiceNo)out.withId++;
+    } catch (e) {
+      out.failed++;
+      noteError_(out.errors,e.stage||'MESSAGE',e.reason||errorCode_(e));
+    }
+  }
+  console.log(JSON.stringify(out));
+  return out;
+}
 function dailySzamlaor() {
   return processSzamlaor_({send:true});
 }
@@ -155,6 +180,19 @@ function pickHeaders_(headers, wanted) {
   }
   return out;
 }
+/** Read Gmail REST JSON directly: the Apps Script advanced-service bridge can omit byte data. */
+function gmailJson_(messageId, attachmentId='') {
+  if (!/^[\w-]{1,2048}$/.test(messageId) || (attachmentId && !/^[\w-]{1,4096}$/.test(attachmentId))) {
+    throw Error('Invalid Gmail ID');
+  }
+  const endpoint='https://gmail.googleapis.com/gmail/v1/users/me/messages/'+encodeURIComponent(messageId)
+    +(attachmentId ? '/attachments/'+encodeURIComponent(attachmentId) : '?format=full');
+  const response=UrlFetchApp.fetch(endpoint,{method:'get',headers:{Authorization:'Bearer '+ScriptApp.getOAuthToken()},
+    muteHttpExceptions:true,followRedirects:false});
+  const code=response.getResponseCode();
+  if (code!==200) throw Error('Gmail HTTP '+code);
+  return JSON.parse(response.getContentText());
+}
 function emailParts_(p, dst, messageId, depth=0) {
   if (!p) return;
   if (depth>24) { dst.bodyErrors.push('NESTING_LIMIT'); return; }
@@ -172,7 +210,7 @@ function emailParts_(p, dst, messageId, depth=0) {
       try { value=bodyText_(p.body.data,charset); }
       catch (inlineError) {
         if (!p.body.attachmentId) throw inlineError;
-        const remote=step_('BODY_ATTACHMENT', () => Gmail.Users.Messages.Attachments.get('me',messageId,p.body.attachmentId));
+        const remote=step_('BODY_ATTACHMENT', () => gmailJson_(messageId,p.body.attachmentId));
         try { value=bodyText_(remote?.data,charset); }
         catch (e) { throw {stage:'BODY_ATTACHMENT',reason:e.reason || (e.name==='URIError' ? 'UTF8' : errorCode_(e))}; }
       }
@@ -199,7 +237,7 @@ function docsText_(doc) {
 }
 function readPdf_(messageId,p,ocr) {
   if (!p.body || p.body.size > SO.maxPdf) return {notice:'A PDF túl nagy vagy nem hozzáférhető.'};
-  const source = p.body.attachmentId ? Gmail.Users.Messages.Attachments.get('me',messageId,p.body.attachmentId) : p.body;
+  const source = p.body.attachmentId ? gmailJson_(messageId,p.body.attachmentId) : p.body;
   const bytes = wireBytes_(source?.data,SO.maxPdf);
   if (bytes.slice(0,5).map(b=>String.fromCharCode(b)).join('') !== '%PDF-') return {notice:'A csatolmány nem felismerhető PDF.'};
   const signed = bytes.map(b=>b>127 ? b-256 : b);
@@ -234,9 +272,9 @@ function cleanupOcr_(prop) {
   });
   return warnings;
 }
-function importOne_(id, s, rows, ocr) {
-  const msg = step_('GMAIL_GET', () => Gmail.Users.Messages.get('me', id, {format:'full'}));
-  if ((msg.labelIds || []).some(x=>['SPAM','TRASH','DRAFT','SENT'].includes(x))) return false;
+function processMail_(id, ocr) {
+  const msg = step_('GMAIL_GET', () => gmailJson_(id));
+  if ((msg.labelIds || []).some(x=>['SPAM','TRASH','DRAFT','SENT'].includes(x))) return {outcome:'skipped'};
   const {email,parts} = step_('MESSAGE_DECODE', () => {
     if (!msg.payload) throw Error('Missing payload');
     const h = pickHeaders_(msg.payload.headers,['subject','from']);
@@ -245,6 +283,7 @@ function importOne_(id, s, rows, ocr) {
     const text = parts.plain.join('\n') || htmlPlain_(parts.html.join('\n'));
     return {email:{subject:h.subject,from:h.from,text},parts};
   });
+  if (SzamlaCore.nonBillMail(email)) return {outcome:'skipped',reason:'nonBillMail'};
   const names = parts.files.map(p=>p.filename || '');
   const unreadable = !email.text.trim() && parts.bodyErrors.length > 0;
   let isCandidate = step_('CANDIDATE', () => SzamlaCore.candidate(email, names));
@@ -252,25 +291,45 @@ function importOne_(id, s, rows, ocr) {
   if (!isCandidate && unreadable && typeof msg.snippet==='string' && msg.snippet) {
     isCandidate = step_('CANDIDATE', () => SzamlaCore.candidate({...email,text:msg.snippet.slice(0,500)},names));
   }
-  if (!isCandidate) {
+  if (!isCandidate && !names.length) {
     if (unreadable) throw parts.bodyErrors[0];
-    return false;
+    return {outcome:'skipped'};
   }
-  let selected = {};
-  if (parts.files.length === 1) {
-    try { selected = step_('PDF_ATTACHMENT', () => readPdf_(id,parts.files[0],ocr)); }
-    catch (e) {
-      // A broken attachment must be visible as a review entry, never a payable invoice.
-      selected = {notice:'A PDF-csatolmány nem volt olvasható (' + e.reason + '); ellenőrizd az eredetit.'};
-    }
+  const docs = [];
+  if (parts.files.length <= 5) for (const file of parts.files) {
+    let candidate;
+    try { candidate = step_('PDF_ATTACHMENT', () => readPdf_(id,file,ocr)); }
+    catch (e) { candidate = {notice:'A PDF-csatolmány nem volt olvasható (' + e.reason + '); ellenőrizd az eredetit.'}; }
+    if (candidate.text) candidate.document = step_('PDF_PARSE',()=>SzamlaPdf.extract(candidate.text,file.filename,SzamlaCore));
+    docs.push(candidate);
   }
+  const bills=docs.filter(x=>['invoice','proforma','credit'].includes(x.document?.kind));
+  const unknown=docs.filter(x=>!x.document || x.document.kind==='unknown');
+  if (!bills.length && docs.length && docs.every(x=>['receipt','nonInvoice'].includes(x.document?.kind))) return {outcome:'skipped',reason:'nonBillPdf'};
+  if (!bills.length && !isCandidate) {
+    if (unreadable) throw parts.bodyErrors[0];
+    return {outcome:'skipped'};
+  }
+  const selected=bills.length===1 ? bills[0] : (docs.length===1 ? docs[0] : {});
+  const kind=selected.document?.kind;
   const note = [selected.notice,
     unreadable ? 'A levéltörzs nem volt olvasható (' + parts.bodyErrors[0].reason + '); ellenőrizd az eredetit.' : '',
-    parts.files.length > 1 ? 'Több PDF: ellenőrizd külön az eredeti bizonylatokat.' : '',
+    bills.length > 1 ? 'Több számlabizonylat: ne kezeld egyetlen fizetendő tételként.' : '',
+    parts.files.length>5 ? 'Túl sok PDF egy levélben: ellenőrizd a csatolmányokat.' : '',
+    unknown.length && (unknown.length>1 || !selected.notice) ? 'Nem minden PDF típusa vagy szövege volt megállapítható.' : '',
+    docs.some(d=>d.document?.kind==='receipt') ? 'Fizetési nyugta is érkezett: ne fizesd újra ellenőrzés nélkül.' : '',
     parts.unknownDocs ? 'Van nem feldolgozott csatolmány.' : '',
     !parts.files.length && /(?:számla (?:megtekintése|letöltése)|view (?:your )?invoice|download (?:your )?invoice|számlaértesítő|fizessen online)/iu.test(email.subject + ' ' + email.text) ? 'Számlalink lehet a levélben; a rendszer nem nyit meg linket.' : '',
   ].filter(Boolean).join(' ');
-  const p = step_('PARSE', () => SzamlaCore.extract(email,selected.text,note));
+  const p = step_('PARSE', () => SzamlaCore.extract(email,'',note,['invoice','proforma','credit'].includes(kind)?selected.document:null));
+  return {outcome: 'candidate', invoice:p, hash:selected.hash || '', threadId:msg.threadId, documentKind:kind || '',
+    documentCount:bills.length, documentIssueDate:selected.document?.issueDate || ''};
+}
+function importOne_(id, s, rows, ocr) {
+  const result=processMail_(id,ocr);
+  if (result.outcome!=='candidate') return false;
+  const p=result.invoice;
+  const selected={hash:result.hash};
   const sameHash = selected.hash && rows.byHash.get(selected.hash + '|' + p.kind);
   const business = p.businessKey && rows.byBusiness.get(p.businessKey);
   const previous = sameHash || business;
@@ -283,7 +342,7 @@ function importOne_(id, s, rows, ocr) {
       'Korábbi Gmail ID: ' + previous.id;
   }
   const link = 'https://mail.google.com/mail/u/?authuser=' + encodeURIComponent(s.email) + '#all/' +
-    encodeURIComponent(msg.threadId || id);
+    encodeURIComponent(result.threadId || id);
   const safe = SzamlaCore.sheetText;
   step_('SHEET_WRITE', () => s.tab.appendRow([id,new Date(),safe(p.sender),safe(p.subject),p.kind,safe(p.invoiceNo),p.amount,p.currency,
     p.due,p.status,safe(p.reason),link,selected.hash || '',p.businessKey]));
@@ -369,7 +428,7 @@ function processSzamlaor_(options) {
       MailApp.sendEmail({to:s.email,subject:'Számlaőr – határidők és ellenőrzések',body:report.body});
       s.prop.setProperty('SZO_LAST_NOTICE',now);
     }
-    const result={decoder:'mime-v3',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
+    const result={decoder:'pdf-v1',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,
       pendingReviewOrDue:report.count,sheet:s.book.getUrl()};
     console.log(JSON.stringify(result));
     return result;

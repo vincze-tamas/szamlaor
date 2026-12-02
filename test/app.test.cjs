@@ -4,13 +4,14 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const crypto=require('node:crypto');
 const core=fs.readFileSync(require.resolve('../src/Core.js'),'utf8');
+const pdf=fs.readFileSync(require.resolve('../src/InvoicePdf.js'),'utf8');
 const app=fs.readFileSync(require.resolve('../src/Main.js'),'utf8');
 const HEADER=['Gmail ID','Rögzítve','Feladó','Tárgy','Típus','Számlaszám','Összeg','Pénznem','Határidő','Státusz','Ellenőrzési megjegyzés','Forráslevél','PDF lenyomat','Bizonylatkulcs'];
 const str='Fizetési határidő: 2026. 12. 03.\nFizetendő: 11 145 Ft\nSzámlaszám: TSZ-1234';
 const part=(s,mimeType='text/plain')=>({mimeType,body:{data:Buffer.from(s).toString('base64url'),size:Buffer.byteLength(s)}});
 const msg=(id,payload=part(str),labelIds=[],subject='Számla')=>({id,threadId:'thread-'+id,labelIds,payload:{...payload,headers:[{name:'Subject',value:subject},{name:'From',value:'Teszt <billing@example.test>'}]}});
-function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false, failBlob=false, bodyAttachment=null}={}) {
-  const values=[HEADER], mail=[], deleted=[], calls=[];
+function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false, failBlob=false, bodyAttachment=null, pdfText=str}={}) {
+  const values=[HEADER], mail=[], deleted=[], calls=[],requests=[];
   const props=new Map([['SZO_SHEET','sheet'],['SZO_OWNER','owner@example.test'],['SZO_OCR',String(ocr)]]);
   const prop={getProperty:k=>props.get(k),setProperty:(k,v)=>props.set(k,v),getProperties:()=>Object.fromEntries(props),deleteProperty:k=>props.delete(k)};
   const tab={getLastRow:()=>values.length,appendRow:r=>{if(failWrite) throw Error('Data validation: leak@example.invalid'); values.push(r);},
@@ -21,8 +22,20 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, fail
       Labels:{list:()=>({labels:[{name:'Szamlaor-Pilot',id:'L'}]})},
       Messages:{Attachments:{get:()=>{if(!bodyAttachment) throw Error('404 attachment unavailable'); return bodyAttachment;}},list:(who,opt)=>{calls.push(opt);if(failList)throw Error('offline');return {messages:data.map(d=>({id:d.id}))}},
         get:(_who,id)=>{if(failGet)throw Error('403 Permission denied: leak@example.invalid'); return data.find(d=>d.id===id);}}}},
+    ScriptApp:{getOAuthToken:()=> 'synthetic-token'},
+    UrlFetchApp:{fetch:(u,opts)=>{
+      const url=new URL(u); requests.push([url.pathname,url.search,opts.followRedirects]);
+      assert.equal(url.origin,'https://gmail.googleapis.com');
+      assert.equal(opts.headers.Authorization,'Bearer synthetic-token');
+      const path=url.pathname.split('/').filter(Boolean);
+      if(path.includes('attachments')) {
+        const val=Array.isArray(bodyAttachment) ? bodyAttachment.shift() : bodyAttachment;
+        return {getResponseCode:()=>val ? 200 : 404,getContentText:()=>JSON.stringify(val)};
+      }
+      return {getResponseCode:()=>failGet ? 403 : 200,getContentText:()=>JSON.stringify(data.find(d=>d.id===path.at(-1)))};
+    }},
     Drive:{Files:{create:(metadata,blob)=>{assert.equal(blob.type,'application/pdf');return {id:'temporary'};},remove:id=>deleted.push(id)}},
-    Docs:{Documents:{get:()=>({body:{content:[{paragraph:{elements:[{textRun:{content:str}}]}}]}})}},
+    Docs:{Documents:{get:()=>({body:{content:[{paragraph:{elements:[{textRun:{content:Array.isArray(pdfText) ? pdfText.shift() : pdfText}}]}}]}})}},
     PropertiesService:{getUserProperties:()=>prop},
     SpreadsheetApp:{openById:()=>book,flush(){}},
     LockService:{getUserLock:()=>({tryLock:()=>true,releaseLock(){}})},
@@ -32,8 +45,8 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, fail
       DigestAlgorithm:{SHA_256:'SHA_256'},
       computeDigest:(_a,b)=>[...crypto.createHash('sha256').update(Buffer.from(b)).digest()]},
   });
-  vm.runInContext(core+'\n'+app,context);
-  return {values, mail, deleted, calls, setList:fn=>{context.Gmail.Users.Messages.list=fn;}, run:name=>vm.runInContext(name+'()',context)};
+  vm.runInContext(core+'\n'+pdf+'\n'+app,context);
+  return {values, mail, deleted, calls, requests, setList:fn=>{context.Gmail.Users.Messages.list=fn;}, run:name=>vm.runInContext(name+'()',context)};
 }
 test('preview writes one deduplicated record without mail; no label is required',()=>{
   const m=setup({data:[msg('id1'), msg('id2',part(str),['SENT'])]});
@@ -124,7 +137,7 @@ test('Hungarian UTF-8 invoice is read even when the Apps Script Blob bridge fail
   const text='Árvíztűrő tükörfúrógép.\n'+str;
   const m=setup({data:[msg('id1',part(text),[],'Új számla')],failBlob:true});
   const v=m.run('previewSzamlaor');
-  assert.equal(v.decoder,'mime-v3'); assert.equal(v.failed,0); assert.equal(v.added,1);
+  assert.equal(v.decoder,'pdf-v1'); assert.equal(v.failed,0); assert.equal(v.added,1);
   assert.equal(m.values[1][8],'2026-12-03');
 });
 test('text body stored as a Gmail attachment is fetched and decoded',()=>{
@@ -198,4 +211,41 @@ test('PDF byte arrays retain the PDF signature and the decoded deadline',()=>{
   const r=m.run('previewSzamlaor');
   assert.equal(r.added,1); assert.equal(r.failed,0);
   assert.equal(m.values[1][8],'2026-12-03'); assert.deepEqual(m.deleted,['temporary']);
+});
+test('two actual PDF types are classified by content rather than PDF names; never payable when a receipt is present',()=>{
+  const mime={mimeType:'multipart/mixed',parts:[
+    {...part('%PDF-invoice','application/pdf'),filename:'purchase-order.pdf'},
+    {...part('%PDF-receipt','application/pdf'),filename:'invoice-decoration.pdf'},
+  ]};
+  const m=setup({data:[msg('p1',mime,[],'Payment documents')],
+    pdfText:['Invoice\nInvoice number SAMPLE-701\nAmount Due (EUR) 31.52','Receipt\nInvoice number SAMPLE-701\nAmount paid 31.52 EUR']});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.added,1);
+  assert.equal(m.values[1][5],'SAMPLE-701'); assert.equal(m.values[1][6],31.52);
+  assert.equal(m.values[1][9],'ELLENŐRIZENDŐ');
+  assert.match(m.values[1][10],/Fizetési nyugta/);
+});
+test('a PDF receipt or administrative mail is not inserted as an invoice',()=>{
+  const m1=setup({data:[msg('r',part('%PDF-receipt','application/pdf'),[],'Invoice documents')],
+    pdfText:'Receipt\nInvoice number SAMPLE-701\nAmount paid 31.52 EUR'});
+  assert.equal(m1.run('previewSzamlaor').added,0);
+  const admin='A fiókodba beérkező gázszámláidat fizetheted ki a portálon. Ezt követően a szolgáltató közvetlenül küld számlát.';
+  const m2=setup({data:[msg('a',part(admin),[],'Gázszámla ügyintézés')]});
+  assert.equal(m2.run('previewSzamlaor').added,0);
+});
+test('two different bills in one email do not collapse into one payable record',()=>{
+  const mime={mimeType:'multipart/mixed',parts:[part('%PDF-one','application/pdf'),part('%PDF-two','application/pdf')]};
+  const m=setup({data:[msg('m',mime)],pdfText:[
+    'Invoice\nInvoice number TOY-901\nAmount due 12 EUR','Invoice\nInvoice number TOY-902\nAmount due 96 EUR']});
+  const r=m.run('previewSzamlaor');
+  assert.equal(r.added,1); assert.equal(m.values[1][9],'ELLENŐRIZENDŐ');
+  assert.match(m.values[1][10],/Több számlabizonylat/);
+});
+test('PDF-only dry-run never sends or writes a spreadsheet row and fixes authenticated host',()=>{
+  const m=setup({data:[msg('audit',part('%PDF-fixture','application/pdf'))],
+    pdfText:'Invoice\nInvoice number SAMPLE-702\nAmount due 37 EUR'});
+  const r=m.run('previewPdfIngestion');
+  assert.equal(r.scanned,1);assert.equal(r.failed,0);assert.equal(r.withAmount,1);assert.equal(r.withId,1);
+  assert.equal(r.documentKinds.invoice,1);assert.equal(m.values.length,1);assert.equal(m.mail.length,0);
+  assert.equal(m.requests.length,1);assert.deepEqual(m.requests[0],['/gmail/v1/users/me/messages/audit','?format=full',false]);
 });
