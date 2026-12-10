@@ -12,6 +12,7 @@ function setupSzamlaor() {
   const email = mailbox_();
   if (prop.getProperty('SZO_SHEET')) {
     const old = state_();
+    ensureSettledRowFormat_(old.tab);
     console.log(old.book.getUrl());
     return old.book.getUrl();
   }
@@ -25,6 +26,7 @@ function setupSzamlaor() {
   tab.getRange('J2:J').setDataValidation(SpreadsheetApp.newDataValidation()
     .requireValueInList(SO.statuses, true).setAllowInvalid(false).build());
   tab.hideColumns(13,2);
+  ensureSettledRowFormat_(tab);
   prop.setProperties({SZO_SHEET:book.getId(), SZO_OWNER:email});
   console.log(book.getUrl());
   return book.getUrl();
@@ -419,16 +421,86 @@ function scan_(s) {
   } while(next && !partial);
   return {added,failed,skipped,partial,scanError,errors};
 }
+/** Install one native, live rule; do not modify any cell values or other rules. */
+function ensureSettledRowFormat_(tab) {
+  const formula='=($J2="FIZETVE")+($J2="NEM_FIZETENDŐ")>0';
+  const rules=tab.getConditionalFormatRules();
+  if (rules.some(rule=>rule.getBooleanCondition()?.getCriteriaValues()[0]===formula)) return;
+  const settled=SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied(formula).setBackground('#DFEEDD').setRanges([tab.getRange('A2:N')]).build();
+  tab.setConditionalFormatRules([settled,...rules]);
+}
+
+const SO_REPORT = Object.freeze({
+  LEJÁRT: {rank:0,color:'#F8DEDA',ink:'#8B2D25',label:'lejárt'},
+  MA: {rank:1,color:'#F9EDC7',ink:'#523B09',label:'ma esedékes'},
+  HAMAROSAN: {rank:2,color:'#F1EEE7',ink:'#473D30',label:'hamarosan esedékes'},
+  ELLENŐRIZENDŐ: {rank:3,color:'#DFEBF1',ink:'#173E54',label:'ellenőrizendő'}
+});
+function emailText_(value) {
+  return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+}
+function reportDate_(value) {
+  const iso=SzamlaCore.parseDate(value);
+  if (!iso) return '';
+  const [year,month,day]=iso.split('-');
+  const months=['jan.','febr.','márc.','ápr.','máj.','jún.','júl.','aug.','szept.','okt.','nov.','dec.'];
+  return {year,short:months[Number(month)-1]+' '+Number(day)+'.'};
+}
+function reportAmount_(amount,currency) {
+  if (amount==='' || amount===null || !currency || !Number.isFinite(Number(amount))) return '';
+  const number=Number(amount);
+  const [whole,fraction]=number.toFixed(currency==='HUF' && Number.isInteger(number) ? 0 : 2).split('.');
+  return whole.replace(/\B(?=(\d{3})+(?!\d))/g,' ')+
+    (fraction ? ','+fraction : '')+' '+(currency==='HUF' ? 'Ft' : currency);
+}
+function reportHtml_(rows,counts,warning,overflow,now) {
+  const esc=emailText_;
+  const date=reportDate_(now);
+  const rowsHtml=rows.map(x=>{
+    const style=SO_REPORT[x.flag], due=reportDate_(x.due);
+    const link='<a href="'+esc(x.url)+'" style="color:#172B43;text-decoration:underline;font-weight:bold">'+esc(x.name)+'</a>';
+    const side=due ? '<div style="font-weight:bold">'+esc(due.short)+'</div>' : '';
+    const status='<div style="color:'+style.ink+';font-size:12px;font-weight:bold">'+esc(x.flag)+'</div>';
+    const details=x.flag==='ELLENŐRIZENDŐ' && !x.displayAmount
+      ? '<div style="font-size:13px;margin-top:3px">Az összeg még nem igazolt.</div>' : '';
+    return '<tr bgcolor="'+style.color+'" style="background-color:'+style.color+'">'+
+      '<td width="28%" style="padding:13px 10px;border-bottom:3px solid #fff;vertical-align:top">'+side+status+'</td>'+
+      '<td style="padding:13px 6px;border-bottom:3px solid #fff;overflow-wrap:anywhere">'+link+details+'</td>'+
+      '<td align="right" style="padding:13px 10px;border-bottom:3px solid #fff;font-weight:bold">'+esc(x.displayAmount)+'</td></tr>';
+  }).join('');
+  return '<!doctype html><html lang="hu"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>'+
+    '<body style="margin:0;background:#fff;color:#172522;font-family:Verdana,Arial,sans-serif">'+
+    '<div style="max-width:620px;margin:0 auto;padding:16px">'+
+    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-bottom:2px solid #172522">'+
+    '<tr><td style="font: bold 22px Trebuchet MS,Verdana,Arial,sans-serif;padding:0 6px 10px 0">Számlaőr</td>'+
+    '<td align="right" style="font-size:14px;padding:0 0 10px">'+esc(date.year+'. '+date.short)+'</td></tr></table>'+
+    (counts.length ? '<p style="font-size:14px;margin:13px 0">'+esc(counts.join(' · '))+'</p>' : '')+
+    (warning ? '<p style="border-left:3px solid #8B2D25;padding:8px;font-size:14px">'+esc(warning)+'</p>' : '')+
+    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:14px">'+rowsHtml+'</table>'+
+    (overflow ? '<p style="font-size:13px">További tételek: '+overflow+'</p>' : '')+
+    (rows.length ? '<p style="font-size:12px">Csak ellenőrzött számlát fizess.</p>' : '')+
+    '</div></body></html>';
+}
 function buildReport_(s,ingest,now) {
-  const order={LEJÁRT:0,MA:1,HAMAROSAN:2,ELLENŐRIZENDŐ:3};
-  const summary=rowValues_(s.tab).map(v=>({subject:v[3],type:v[4],amount:v[6],currency:v[7],due:formatDue_(v[8]),status:v[9]}))
+  const summary=rowValues_(s.tab).map((v,i)=>({row:i+2,name:String(v[3] || v[2] || v[4] || 'Számla'),
+    amount:v[6],currency:v[7],due:formatDue_(v[8]),status:v[9]}))
     .map(x=>({...x,flag:SzamlaCore.reminder(x,now,3)})).filter(x=>x.flag)
-    .sort((a,b)=>order[a.flag]-order[b.flag] || String(a.due).localeCompare(String(b.due)));
-  const lines=summary.slice(0,35).map(x=>[x.flag,x.type,x.due || 'nincs határidő',x.amount === '' ? '' : x.amount+' '+x.currency,x.subject].filter(Boolean).join(' | '));
-  if (summary.length>35) lines.push('További tételek: '+(summary.length-35));
-  if (ingest.failed || ingest.partial || ingest.scanError) lines.unshift('A beolvasás nem teljes. Ellenőrizd az Apps Script futási naplóját. Hibák: '+ingest.failed+'.');
-  return {count:summary.length, body:lines.length ? 'Számlaőr – '+now+'\n\n'+lines.join('\n')+
-    '\n\nNyilvántartás: '+s.book.getUrl()+'\nCsak ellenőrzött számlát fizess. A rendezett tételeket jelöld a táblázatban.' : ''};
+    .sort((a,b)=>SO_REPORT[a.flag].rank-SO_REPORT[b.flag].rank || String(a.due).localeCompare(String(b.due)));
+  const sheetUrl=s.book.getUrl().split('#')[0]+'#gid='+s.tab.getSheetId();
+  const shown=summary.slice(0,35).map(x=>({...x,displayAmount:reportAmount_(x.amount,x.currency),url:sheetUrl+'&range=A'+x.row}));
+  const tally=summary.reduce((acc,x)=>{acc[x.flag]=(acc[x.flag]||0)+1;return acc;},{});
+  const counts=Object.keys(SO_REPORT).filter(flag=>tally[flag]).map(flag=>tally[flag]+' '+SO_REPORT[flag].label);
+  const overflow=Math.max(0,summary.length-shown.length);
+  const warning=ingest.failed || ingest.partial || ingest.scanError ?
+    'A beolvasás nem teljes. Ellenőrizd az Apps Script futási naplóját. Hibák: '+ingest.failed+'.' : '';
+  if (!shown.length && !warning) return {count:0,body:'',htmlBody:''};
+  const lines=shown.map(x=>[x.flag,x.due || 'nincs határidő',x.displayAmount,x.name,x.url].filter(Boolean).join(' | '));
+  if (overflow) lines.push('További tételek: '+overflow);
+  if (warning) lines.unshift(warning);
+  return {count:summary.length,body:['Számlaőr – '+now,counts.join(' · '),lines.join('\n'),
+    shown.length ? 'Csak ellenőrzött számlát fizess.' : ''].filter(Boolean).join('\n\n'),
+    htmlBody:reportHtml_(shown,counts,warning,overflow,now)};
 }
 function processSzamlaor_(options) {
   const guard = LockService.getUserLock();
@@ -440,9 +512,13 @@ function processSzamlaor_(options) {
     try { ingest=scan_(s); }
     catch (e) { ingest={added:0,failed:1,skipped:0,partial:true,scanError:true,errors:{['SCAN:'+errorCode_(e)]:1}}; }
     SpreadsheetApp.flush();
+    if (options.send) {
+      try { ensureSettledRowFormat_(s.tab); }
+      catch (e) { noteError_(ingest.errors,'SHEET_FORMAT',errorCode_(e)); }
+    }
     const report=buildReport_(s,ingest,now);
     if (options.send && report.body && s.prop.getProperty('SZO_LAST_NOTICE')!==now) {
-      MailApp.sendEmail({to:s.email,subject:'Számlaőr – határidők és ellenőrzések',body:report.body});
+      MailApp.sendEmail({to:s.email,subject:'Számlaőr – határidők és ellenőrzések',body:report.body,htmlBody:report.htmlBody});
       s.prop.setProperty('SZO_LAST_NOTICE',now);
     }
     const result={decoder:'gemini-pdf-v1',added:ingest.added,failed:ingest.failed,skipped:ingest.skipped,partial:ingest.partial,errors:ingest.errors,

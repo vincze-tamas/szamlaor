@@ -27,6 +27,12 @@ A `Gemini 3.5 Flash-Lite` alapértelmezésben közvetlenül az eredeti PDF-et ol
 5. Futtasd a `previewSzamlaor` műveletet. Ez a saját teszttáblába ír, de nem küld e-mailt. Az összeget és a határidőt vesd össze pár ismert, friss számláddal. Az első 14 napban talált régi tételek egy része már rendezett lehet: a napi jelzés bekapcsolása előtt ezt nézd át. A második futás nem duplázhatja ugyanazt a levelet.
 6. Ha rendben a minta, futtasd az `enableSzamlaor` műveletet. Ez naponta egyszer, budapesti idő szerint a 8 órai sávban futtatja a figyelőt. A `dailySzamlaor` kézi futtatása is küldhet összesítőt, ezért csak próbajelzéshez használd. A `disableSzamlaor` leállítja a napi futást. A második fiókhoz külön projektet hozz létre ugyanebből a forrásból.
 
+## Formázott e-mail és zöld számlasorok
+- A napi összesítőben a sor színe és felirata jelzi az állapotot. A számla megnevezése a `Számlák` munkalap megfelelő sorát nyitja meg; a sima szöveges levélben soronként szerepel a link. A rendezett tételek nem jelennek meg az emlékeztetőben.
+- A `FIZETVE` és a `NEM_FIZETENDŐ` tételek teljes sora világoszöldre vált. Ha módosítod a státuszt, a szín rögtön követi. A `setupSzamlaor` a meglévő táblázatra is felteszi a szabályt, számlaimport és levélküldés nélkül. A napi futás szükség esetén szintén telepíti a szabályt. Nem kell hozzá új jogosultság vagy új időzítő.
+- A Sheets-link a küldéskori sorra mutat. Régi levélből ne hagyatkozz a sorlinkre, ha azóta fizikailag átrendezted a táblázatot, vagy a sor fölé beszúrtál vagy onnan töröltél: ellenőrizd a tárgyat és a számlaszámot. Nézethez a forrássorokat nem mozgató szűrőnézetet használd.
+- Meglévő Gemini-alapú telepítésnél ehhez a változáshoz elég lecserélni a `Main.gs` tartalmát a friss `src/Main.js` fájlra. A `setupSzamlaor` futtatásával a zöld jelölés a következő napi futás előtt is bekapcsolható.
+
 ## Ha a próba hibákat jelez
 Ha a futásban `failed` nem nulla, nézd meg az `errors` mezőt. Az szakaszonként és hibakódonként összesít (például `GMAIL_GET:PERMISSION`, `MESSAGE_DECODE:DECODE`, `SHEET_WRITE:SHEET_RULE` vagy `GMAIL_LIST:TEMPORARY`). A `partial: false` csak azt jelenti, hogy a futás nem állt meg a feldolgozási korlátnál, nem azt, hogy minden sikerült. Hibajelentéshez az `errors` mező elegendő; a futás a levéltartalmat, a szolgáltató nyers hibaüzenetét és a számlaadatokat nem írja a naplóba. A napi emlékeztetést akkor kapcsold be, ha a próba eredménye megfelel a mintaszámláknak.
 
