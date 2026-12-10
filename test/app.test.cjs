@@ -53,7 +53,7 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, fail
     LockService:{getUserLock:()=>({tryLock:()=>true,releaseLock(){}})},
     MailApp:{sendEmail:args=>mail.push(args)},
     Utilities:{base64Encode:b=>Buffer.from(b).toString('base64'),formatDate:()=> '2026-12-02',base64DecodeWebSafe:s=>[...Buffer.from(s,'base64url')],
-      newBlob:(b,type)=>{if(failBlob) throw Error('Service bridge error'); return {type,getDataAsString:()=>Buffer.from(b).toString('utf8')};},
+      newBlob:(b,type)=>{if(failBlob) throw Error('Service bridge error'); return {type,getDataAsString:(charset='utf-8')=>new TextDecoder(charset).decode(Uint8Array.from(b))};},
       DigestAlgorithm:{SHA_256:'SHA_256'},
       computeDigest:(_a,b)=>[...crypto.createHash('sha256').update(Buffer.from(b)).digest()]},
   });
@@ -157,6 +157,43 @@ test('Hungarian UTF-8 invoice is read even when the Apps Script Blob bridge fail
   const v=m.run('previewSzamlaor');
   assert.equal(v.decoder,'gemini-pdf-v1'); assert.equal(v.failed,0); assert.equal(v.added,1);
   assert.equal(m.values[1][8],'2026-12-03');
+});
+test('declared UTF-16LE preserves the Hungarian amount and due date',()=>{
+  const data=Buffer.from('Árvíztűrő tükörfúrógép.\n'+str,'utf16le');
+  const body={mimeType:'text/plain',headers:[{name:'Content-Type',value:'text/plain; charset="UTF-16LE"'}],
+    body:{data:data.toString('base64url'),size:data.length}};
+  const m=setup({data:[msg('utf16',{mimeType:'multipart/mixed',parts:[body]},[],'Számla')]});
+  assert.equal(m.run('previewSzamlaor').added,1);
+  assert.equal(m.values[1][6],11145);
+  assert.equal(m.values[1][8],'2026-12-03');
+  assert.equal(m.values[1][9],'NYITOTT');
+});
+function oversizedBody(mimeType='text/plain') {
+  return part('Already paid'+' '.repeat(262144),mimeType);
+}
+test('unreadable independent text part routes otherwise complete invoice to review',()=>{
+  const mime={mimeType:'multipart/mixed',parts:[part(str),oversizedBody()]};
+  const m=setup({data:[msg('incomplete',mime)]});
+  assert.equal(m.run('previewSzamlaor').added,1);
+  assert.equal(m.values[1][9],'ELLENŐRIZENDŐ');
+  assert.match(m.values[1][10],/BODY_LIMIT/);
+});
+test('failed alternatives do not suppress a separate readable invoice warning',()=>{
+  const alt={mimeType:'multipart/alternative',parts:[part(str),oversizedBody('text/html')]};
+  const mime={mimeType:'multipart/mixed',parts:[alt,part('<p>Already paid</p>','text/html')]};
+  const m=setup({data:[msg('paid',mime)]});
+  assert.equal(m.run('previewSzamlaor').added,1);
+  assert.equal(m.values[1][9],'ELLENŐRIZENDŐ');
+  assert.match(m.values[1][10],/ne fizess újra/);
+  assert.doesNotMatch(m.values[1][10],/BODY_LIMIT/);
+});
+test('when all alternatives fail a separate readable invoice is still incomplete',()=>{
+  const alt={mimeType:'multipart/alternative',parts:[oversizedBody(),oversizedBody('text/html')]};
+  const mime={mimeType:'multipart/mixed',parts:[part(str),alt]};
+  const m=setup({data:[msg('all-broken',mime)]});
+  assert.equal(m.run('previewSzamlaor').added,1);
+  assert.equal(m.values[1][9],'ELLENŐRIZENDŐ');
+  assert.match(m.values[1][10],/BODY_LIMIT/);
 });
 test('text body stored as a Gmail attachment is fetched and decoded',()=>{
   const mime={mimeType:'text/html',body:{attachmentId:'text-part',size:128}};

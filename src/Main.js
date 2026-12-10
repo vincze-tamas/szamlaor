@@ -181,10 +181,11 @@ function wireBytes_(data,limit) {
 }
 function bodyText_(data, charset) {
   const bytes=wireBytes_(data,262144);
-  const c=String(charset || 'utf-8').toLowerCase();
-  if (/^(?:iso-8859-[12]|windows-12(?:50|52))$/.test(c)) {
+  const c=String(charset || 'utf-8').trim().toLowerCase();
+  if (c!=='utf-8' && c!=='utf8' && c!=='unicode-1-1-utf-8') {
+    // Use Apps Script's charset-aware decoder only for non-UTF-8 MIME bodies.
     const signed=bytes.map(b=>b>127 ? b-256 : b);
-    return Utilities.newBlob(signed).getDataAsString(c);
+    return Utilities.newBlob(signed).getDataAsString(c).replace(/^\uFEFF/,'');
   }
   const escaped=bytes.map(b=>'%'+b.toString(16).padStart(2,'0')).join('');
   return decodeURIComponent(escaped).replace(/^\uFEFF/,'');
@@ -233,12 +234,34 @@ function emailParts_(p, dst, messageId, depth=0) {
         try { value=bodyText_(remote?.data,charset); }
         catch (e) { throw {stage:'BODY_ATTACHMENT',reason:e.reason || (e.name==='URIError' ? 'UTF8' : errorCode_(e))}; }
       }
-      dst[mime==='text/plain' ? 'plain' : 'html'].push(value);
+      dst.bodyText.push({mime,text:mime==='text/plain' ? value : htmlPlain_(value)});
     } catch (e) {
       dst.bodyErrors.push({stage:e.stage || 'MIME_BODY',reason:e.reason || (e.name==='URIError' ? 'UTF8' : errorCode_(e))});
     }
   }
-  if (Array.isArray(p.parts)) p.parts.forEach(c=>emailParts_(c,dst,messageId,depth+1));
+  if (!Array.isArray(p.parts)) return;
+  if (mime!=='multipart/alternative') {
+    p.parts.forEach(c=>emailParts_(c,dst,messageId,depth+1));
+    return;
+  }
+  // These branches are versions of the same body, not independent messages.
+  // Keep attachment discovery in every branch, but use one usable body version.
+  const versions=p.parts.map(child=>{
+    const branch={bodyText:[],bodyErrors:[],files:dst.files,unknownDocs:false};
+    emailParts_(child,branch,messageId,depth+1);
+    if (branch.unknownDocs) dst.unknownDocs=true;
+    return branch;
+  });
+  const usable=versions.filter(v=>v.bodyText.some(part=>part.text.trim()));
+  const complete=usable.filter(v=>!v.bodyErrors.length);
+  const preferred=complete.length ? complete : usable;
+  const best=preferred.find(v=>v.bodyText.some(part=>part.mime==='text/plain' && part.text.trim())) || preferred[0];
+  if (best) {
+    dst.bodyText.push(...best.bodyText);
+    dst.bodyErrors.push(...best.bodyErrors);
+  } else {
+    versions.forEach(v=>dst.bodyErrors.push(...v.bodyErrors));
+  }
 }
 function digestHex_(bytes) {
   return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes).map(b=>
@@ -266,9 +289,9 @@ function processMail_(id, ocr) {
   const {email,parts} = step_('MESSAGE_DECODE', () => {
     if (!msg.payload) throw Error('Missing payload');
     const h = pickHeaders_(msg.payload.headers,['subject','from']);
-    const parts = {plain:[],html:[],files:[],unknownDocs:false,bodyErrors:[]};
+    const parts = {bodyText:[],files:[],unknownDocs:false,bodyErrors:[]};
     emailParts_(msg.payload,parts,id);
-    const text = parts.plain.join('\n') || htmlPlain_(parts.html.join('\n'));
+    const text = parts.bodyText.map(part=>part.text).join('\n');
     return {email:{subject:h.subject,from:h.from,text},parts};
   });
   if (SzamlaCore.nonBillMail(email)) return {outcome:'skipped',reason:'nonBillMail'};
@@ -301,7 +324,7 @@ function processMail_(id, ocr) {
   const selected=bills.length===1 ? bills[0] : (docs.length===1 ? docs[0] : {});
   const kind=selected.document?.kind;
   const note = [selected.notice,
-    unreadable ? 'A levéltörzs nem volt olvasható (' + parts.bodyErrors[0].reason + '); ellenőrizd az eredetit.' : '',
+    parts.bodyErrors.length ? (unreadable ? 'A levéltörzs nem volt olvasható (' : 'A levéltörzs egy része nem volt olvasható (') + parts.bodyErrors[0].reason + '); ellenőrizd az eredetit.' : '',
     bills.length > 1 ? 'Több számlabizonylat: ne kezeld egyetlen fizetendő tételként.' : '',
     parts.files.length>5 ? 'Túl sok PDF egy levélben: ellenőrizd a csatolmányokat.' : '',
     unknown.length && (unknown.length>1 || !selected.notice) ? 'Nem minden PDF típusa vagy szövege volt megállapítható.' : '',
