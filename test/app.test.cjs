@@ -10,12 +10,16 @@ const HEADER=['Gmail ID','Rögzítve','Feladó','Tárgy','Típus','Számlaszám'
 const str='Fizetési határidő: 2026. 12. 03.\nFizetendő: 11 145 Ft\nSzámlaszám: TSZ-1234';
 const part=(s,mimeType='text/plain')=>({mimeType,body:{data:Buffer.from(s).toString('base64url'),size:Buffer.byteLength(s)}});
 const msg=(id,payload=part(str),labelIds=[],subject='Számla')=>({id,threadId:'thread-'+id,labelIds,payload:{...payload,headers:[{name:'Subject',value:subject},{name:'From',value:'Teszt <billing@example.test>'}]}});
-function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false, failBlob=false, bodyAttachment=null, pdfText=str, geminiKey='synthetic-key-for-tests-only', geminiModel='', geminiStatus=200, geminiResponse=null}={}) {
+function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, failWrite=false, failFormat=false, failBlob=false, bodyAttachment=null, pdfText=str, geminiKey='synthetic-key-for-tests-only', geminiModel='', geminiStatus=200, geminiResponse=null}={}) {
   const values=[HEADER], mail=[], calls=[],requests=[], gemini=[];
+  const unrelatedRule={getBooleanCondition:()=>null};
+  let rules=[unrelatedRule], ruleWrites=0;
+  const range=a1=>({getA1Notation:()=>a1});
   const props=new Map([['SZO_SHEET','sheet'],['SZO_OWNER','owner@example.test'],['SZO_OCR',String(ocr)]]);
   const prop={getProperty:k=>props.get(k),setProperty:(k,v)=>props.set(k,v),getProperties:()=>Object.fromEntries(props),deleteProperty:k=>props.delete(k)};
   const tab={getLastRow:()=>values.length,appendRow:r=>{if(failWrite) throw Error('Data validation: leak@example.invalid'); values.push(r);},
-    getRange:(row)=>({getDisplayValues:()=>[HEADER],getValues:()=>values.slice(row-1)})};
+    getSheetId:()=>17,getRange:row=>typeof row==='string' ? range(row) : ({getDisplayValues:()=>[HEADER],getValues:()=>values.slice(row-1)}),
+    getConditionalFormatRules:()=>rules.slice(),setConditionalFormatRules:value=>{if(failFormat) throw Error('Permission denied');rules=Array.from(value);ruleWrites++;}};
   const book={getSheetByName:()=>tab,getUrl:()=> 'https://docs.google.com/spreadsheets/d/test'};
   const context=vm.createContext({
     console:{log(){}}, Gmail:{Users:{getProfile:()=>({emailAddress:'owner@example.test'}),
@@ -49,7 +53,13 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, fail
       getUserProperties:()=>prop,
       getScriptProperties:()=>({getProperty:k=>k==='GEMINI_API_KEY'?geminiKey:k==='GEMINI_MODEL'?geminiModel:null}),
     },
-    SpreadsheetApp:{openById:()=>book,flush(){}},
+    SpreadsheetApp:{openById:()=>book,flush(){},newConditionalFormatRule:()=>{
+      const v={};
+      const builder={whenFormulaSatisfied:formula=>{v.formula=formula;return builder;},
+        setBackground:color=>{v.color=color;return builder;},setRanges:ranges=>{v.ranges=ranges;return builder;},
+        build:()=>({...v,getBooleanCondition:()=>({getCriteriaValues:()=>[v.formula]}),getRanges:()=>v.ranges})};
+      return builder;
+    }},
     LockService:{getUserLock:()=>({tryLock:()=>true,releaseLock(){}})},
     MailApp:{sendEmail:args=>mail.push(args)},
     Utilities:{base64Encode:b=>Buffer.from(b).toString('base64'),formatDate:()=> '2026-12-02',base64DecodeWebSafe:s=>[...Buffer.from(s,'base64url')],
@@ -58,7 +68,7 @@ function setup({data=[msg('id1')], ocr=true, failList=false, failGet=false, fail
       computeDigest:(_a,b)=>[...crypto.createHash('sha256').update(Buffer.from(b)).digest()]},
   });
   vm.runInContext(core+'\n'+pdf+'\n'+app,context);
-  return {values, mail, calls, requests, gemini, setList:fn=>{context.Gmail.Users.Messages.list=fn;}, run:name=>vm.runInContext(name+'()',context)};
+  return {values, mail, calls, requests, gemini, unrelatedRule, getRules:()=>rules, getRuleWrites:()=>ruleWrites, setList:fn=>{context.Gmail.Users.Messages.list=fn;}, run:name=>vm.runInContext(name+'()',context)};
 }
 test('preview writes one deduplicated record without mail; no label is required',()=>{
   const m=setup({data:[msg('id1'), msg('id2',part(str),['SENT'])]});
@@ -379,4 +389,73 @@ test("Apps Script source does not use logical assignment operators rejected by t
     const source=fs.readFileSync(require.resolve("../src/"+filename+".js"),"utf8");
     assert.doesNotMatch(source,/\|\|=|&&=|\?\?=/u,filename);
   }
+});
+
+const recorded=(subject,due,status='NYITOTT',amount=12345,currency='HUF')=>
+  ['fixture','', 'Test',subject,'Számla','FX-2026',amount,currency,due,status,'','','',''];
+
+test('HTML email uses status colors and invoice-name links to physical sheet rows after report sorting',()=>{
+  const m=setup({data:[]});
+  m.values.push(recorded('Ma & <Ki> "A"', '2026-12-02'),
+    recorded('Rendezve','2026-12-01','FIZETVE'),
+    recorded('Már lejárt','2026-12-01'),
+    recorded('Nincs igazolva','','ELLENŐRIZENDŐ',''),
+    recorded('Eurós','2026-12-03','NYITOTT',12.5,'EUR'),
+    recorded('Nem fizetendő','2026-12-01','NEM_FIZETENDŐ'));
+  m.run('dailySzamlaor');
+  const {htmlBody,body}=m.mail[0];
+  assert.match(htmlBody,/Számlaőr.*2026\. dec\. 2\./s);
+  assert.match(htmlBody,/1 lejárt.*1 ma esedékes.*1 hamarosan esedékes.*1 ellenőrizendő/s);
+  assert.doesNotMatch(htmlBody,/Amit ma nézz meg|Nyilvántartás megnyitása|Rendezve|Nem fizetendő|<Ki>/);
+  assert.match(htmlBody,/#F8DEDA.*range=A4[^>]*>Már lejárt.*#F9EDC7.*range=A2[^>]*>Ma &amp; &lt;Ki&gt; &quot;A&quot;/s);
+  assert.match(htmlBody,/#DFEBF1.*range=A5[^>]*>Nincs igazolva.*Az összeg még nem igazolt/s);
+  assert.match(htmlBody,/href="https:\/\/docs\.google\.com\/spreadsheets\/d\/test#gid=17&amp;range=A6"/);
+  assert.match(htmlBody,/12[\u00a0\u202f ]345[\u00a0\u202f ]Ft/);
+  assert.match(htmlBody,/12,50[\u00a0\u202f ]EUR/);
+  assert.match(body,/Már lejárt.*#gid=17&range=A4/);
+  assert.doesNotMatch(body,/Nyilvántartás:/);
+});
+
+test('both email formats preserve the partial-scan warning and 35-item cap',()=>{
+  const m=setup({data:[],failList:true});
+  for(let i=1;i<=36;i++)m.values.push(recorded('Tétel '+i,'2026-12-02'));
+  m.run('dailySzamlaor');
+  const {htmlBody,body}=m.mail[0];
+  for(const source of [htmlBody,body]) {
+    assert.match(source,/A beolvasás nem teljes/);
+    assert.match(source,/További tételek: 1/);
+    assert.doesNotMatch(source,/Tétel 36/);
+  }
+  assert.equal((htmlBody.match(/<a href=/g)||[]).length,35);
+});
+
+test('existing table gets one top-priority green row rule without rewriting data or other rules',()=>{
+  const m=setup({data:[]});
+  m.values.push(recorded('Saját adat','2026-12-01','FIZETVE'));
+  const before=JSON.stringify(m.values);
+  m.run('setupSzamlaor'); m.run('setupSzamlaor'); m.run('dailySzamlaor');
+  const [ours,other]=m.getRules();
+  assert.equal(m.getRuleWrites(),1);
+  assert.equal(m.getRules().length,2);
+  assert.equal(other,m.unrelatedRule);
+  assert.equal(ours.formula,'=($J2="FIZETVE")+($J2="NEM_FIZETENDŐ")>0');
+  assert.equal(ours.color,'#DFEEDD');
+  assert.equal(ours.ranges[0].getA1Notation(),'A2:N');
+  assert.equal(JSON.stringify(m.values),before);
+  assert.equal(m.mail.length,0);
+});
+
+test('scheduled run also installs green formatting on an existing table without a separate setup run',()=>{
+  const m=setup({data:[]});
+  m.run('dailySzamlaor');
+  assert.equal(m.getRuleWrites(),1);
+  assert.equal(m.mail.length,0);
+});
+
+test('a styling failure is diagnosed but does not suppress invoice alerts',()=>{
+  const m=setup({data:[],failFormat:true});
+  m.values.push(recorded('Továbbra is esedékes','2026-12-02'));
+  const r=m.run('dailySzamlaor');
+  assert.equal(r.errors['SHEET_FORMAT:PERMISSION'],1);
+  assert.match(m.mail[0].htmlBody,/Továbbra is esedékes/);
 });
