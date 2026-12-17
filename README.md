@@ -41,6 +41,21 @@ A Google hozzájárulásban kért Gmail-jog olvasási, fiókszintű; a script sz
 
 A felismerés magyar és angol címkékből, néhány dátum- és összegformátumból dolgozik. Ha nincs biztos találat, nem találja ki. A keresőmintákon kívüli, régebbi és nem Gmailen érkező számlákat nem biztos, hogy észreveszi. A rendezett állapotot nem következteti ki e-mailből. A nyitott sorok a keresési ablak lejárta után is emlékeztethetők. Ha sok tétel gyűlik össze vagy egy import hibázik, az összesítő figyelmeztet; a következő futás a már beírt leveleket átugorja. Előfizetés tervezett következő díjfizetése nem ugyanaz, mint egy ténylegesen beérkezett számla, ezért a pilot nem talál ki ismétlődő határidőt.
 
+## Banki fizetési egyeztetés: csak olvasó előnézet
+
+A Node-os előnézet egyetlen bankszámla már lekért, könyvelt tételeit veti össze a `Számlák` munkalap soraival. Nem fut a napi Apps Scriptben, nem kapcsolódik a bankhoz, nem ír a táblázatba, és nem küld értesítést. Az éles hitelesítés és az adatátadás külön bekötés.
+
+```bash
+node scripts/preview-bank-matches.cjs < szintetikus-bemenet.json
+```
+
+A JSON mezői: `invoiceValues` (táblázatsorok a fejléccel együtt, nyers numerikus cellaértékekkel), `transactions` (egy bankszámla összes lekért tranzakcióoldalának tételei), `dateFrom`, `dateTo` (ISO dátum, mindkét határ beleszámít, legfeljebb 30 nap). Hiányos vagy sikertelen lekérést ne adj át kész egyeztetésként. Valódi futáskor az olvasó folyamat memóriából, csövön adja át a választ; ne készüljön banki JSON-fájl, és ne kerüljön nyers bemenet naplóba, chatbe vagy GitHubra.
+
+- `PAID_CANDIDATE`: egyetlen pozitív, nyitott számlához pontosan egy könyvelt terhelés tartozik, azonos összeggel és pénznemmel, valamint teljes számlaszámmal a fizetési hivatkozásban vagy a közleményben. Nem automatikus `FIZETVE` jelölés.
+- `REVIEW`: több számla vagy terhelés verseng, nincs stabil banki azonosító, azonos azonosítóhoz eltérő tétel tartozik, illetve a terhelés mellett egyező jóváírás is van. Az összeget önmagában nem tekinti egyezésnek.
+- A kimenet csak számlasor-azonosítót, javaslatot és egyezés esetén könyvelési dátumot tartalmaz. Az ugyanazzal a banki azonosítóval ismételten érkező azonos tétel egyszer számít; ugyanarra a bemenetre ugyanaz a javaslat jön. Táblázatba írás és tartós javaslattárolás nincs.
+- Ha nincs javaslat, az **nem bizonyítja**, hogy a számla nincs kifizetve. A másik bankszámláról fizetett, eltérő közleményű, összevont, részletekben fizetett vagy az időablakon kívüli számla nem párosítható ezzel a szabállyal. Banki sor csak akkor rendelhető hozzá, ha a teljes számlaszám tényleg szerepel a banki adatban.
+
 ## Tesztek
 `node --test` (Node.js 20+). A PDF parser, a külön PDF-próba és a Gmail → táblázat → értesítés útvonal tesztjei szintetikus példákkal, helyettesített Google-szolgáltatásokkal futnak. A valódi Apps Script engedélyezését, az OCR minőségét és a tényleges e-mail-kézbesítést a felhasználói pilotban kell ellenőrizni.
 
